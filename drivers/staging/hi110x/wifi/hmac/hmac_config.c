@@ -1091,7 +1091,14 @@ OAL_STATIC uint32_t hmac_del_vap_post_process(mac_vap_stru *pst_vap)
 
     pst_hmac_device = hmac_res_get_mac_dev(pst_vap->uc_device_id);
     if (oal_likely(pst_hmac_device != NULL)) {
-        hmac_scan_clean_scan(&(pst_hmac_device->st_scan_mgmt));
+        /*
+         * Do not wipe the scanned BSS list on netdev down: userspace (wpa_supplicant)
+         * retains scan results across MAC address updates and down/up cycles.
+         * Wiping the list causes the first connect request to fail with -EPERM
+         * ("find bss failed by bssid") and triggers a 1-second full rescan penalty.
+         * The scan list is properly aged and cleaned by hmac_scan_clean_expire_scanned_bss()
+         * during subsequent scans and by hmac_scan_exit() on module unload.
+         */
 #ifdef _PRE_WLAN_FEATURE_MONITOR
         // wlan0下电清除sniffer所置标记
         if (pst_hmac_device->en_monitor_mode == OAL_TRUE) {

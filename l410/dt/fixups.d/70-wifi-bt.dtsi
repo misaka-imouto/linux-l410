@@ -12,11 +12,9 @@
 // Describe the chip as a serdev child so the driver owns the port.
 &{/amba/uart@fa041000} {
 	/*
-	 * PIO: pl011 + hisi-dma64 is unvalidated, and the 32-byte FIFOs with RTS/CTS
-	 * are enough for the 4 Mbit/s BUART.
+	 * BUART DMA: pl011 uses dmas = <&dmac 6 &dmac 7> from firmware DT.
+	 * Hardware request 6 is RX, request 7 is TX on hisi-dma64 (0xfa000000).
 	 */
-	/delete-property/ dmas;
-	/delete-property/ dma-names;
 
 	/*
 	 * The vendor pl011 driver applied the node's "clock-rate" (166 MHz) with
