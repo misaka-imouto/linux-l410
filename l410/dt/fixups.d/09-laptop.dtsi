@@ -16,10 +16,18 @@
 	wakeup-source;
 };
 
+// Touchpad bus: Fast Mode (400kHz) and 300ns SDA hold time, matching vendor 4.19 baseline
+&{/amba/i2c@FA04E000} {
+	clock-frequency = <400000>;
+	i2c-sda-hold-time-ns = <300>;
+};
+
 // Touchpad: Goodix 27C6:01E0 on this unit; other units carry an Elan part at 0x15.
+// Goodix requires sufficient power-on/reset delay (180ms) for internal MCU boot before I2C probe.
 &{/amba/i2c@FA04E000/goodix_clickpad_i2c6@5d} {
 	compatible = "goodix-clickpad", "hid-over-i2c";
 	interrupts-extended = <&{/amba/gpio@fa8b1000} 4 8>;
+	post-power-on-delay-ms = <180>;
 	/delete-property/ irq_gpio;
 };
 

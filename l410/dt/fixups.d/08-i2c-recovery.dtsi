@@ -19,9 +19,6 @@
 	l410_i2c4_gpio: l410-i2c4-gpio {
 		pinctrl-single,pins = <0x40 0x00 0x44 0x00>;		// gpio029, gpio030
 	};
-	l410_i2c6_gpio: l410-i2c6-gpio {
-		pinctrl-single,pins = <0x110 0x00 0x114 0x00>;		// gpio237, gpio238
-	};
 };
 
 &{/pinmux@fa89c000} {
@@ -46,13 +43,10 @@
 	sda-gpios = <&{/amba/gpio@fe005000} 6 6>;
 };
 
-// i2c-6: touchpad
-&{/amba/i2c@FA04E000} {
-	pinctrl-names = "default", "idle", "gpio";
-	pinctrl-2 = <&l410_i2c6_gpio>;
-	scl-gpios = <&{/amba/gpio@fa8b1000} 5 6>;
-	sda-gpios = <&{/amba/gpio@fa8b1000} 6 6>;
-};
+// Note: i2c-6 (touchpad) is intentionally NOT given GPIO recovery.
+// Generic GPIO recovery drives SCL low for 10us during driver probe, which
+// puts the Goodix 27C6:01E0 touch controller into an unrecoverable NACK state.
+// 4.19 vendor baseline never enabled generic GPIO recovery on i2c-6.
 
 // i2c-7: keyboard and EC (cs-gpios lists SCL = line 2, SDA = line 1)
 &{/amba/i2c@FA04F000} {
