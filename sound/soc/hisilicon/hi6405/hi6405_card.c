@@ -52,6 +52,7 @@
 #define CS35L36_INT3_STATUS	0x00d00008
 #define CS35L36_INT1_MASK	0x00d00040
 #define CS35L36_INT3_MASK	0x00d00048
+#define CS35L36_PLLSRC_SCLK	0
 
 enum hi6405_amp_type {
 	HI6405_AMP_NONE,
@@ -257,6 +258,18 @@ static int hi6405_spk_init(struct snd_soc_pcm_runtime *rtd)
 			/* RX1 is the left slot, RX2 the right slot */
 			snd_soc_component_update_bits(amp, CS35L36_ASP_RX1_SLOT,
 				CS35L36_ASP_RX1_SLOT_MASK, i);
+			/*
+			 * CS35L36 requires PLL reference clock configuration.
+			 * The Hi6405 codec I2S4 provides 48 kHz 32-bit stereo,
+			 * giving SCLK (bit clock) = 48000 * 32 * 2 = 3.072 MHz.
+			 */
+			ret = snd_soc_component_set_sysclk(amp, CS35L36_PLLSRC_SCLK,
+							    0, 3072000, SND_SOC_CLOCK_IN);
+			if (ret)
+				dev_warn(rtd->card->dev, "CS35L36 amp %d set_sysclk failed: %d\n", i, ret);
+			ret = snd_soc_dai_set_sysclk(dai, 0, 3072000, SND_SOC_CLOCK_IN);
+			if (ret)
+				dev_warn(rtd->card->dev, "CS35L36 amp %d dai set_sysclk failed: %d\n", i, ret);
 			continue;
 		}
 
