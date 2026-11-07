@@ -146,7 +146,14 @@ static int echub_bat_update(struct echub_battery *bat)
 		return alarm;
 
 	guard(mutex)(&bat->lock);
+	/* The EC updates REMAINING/FULL (1 mAh steps) long before RSOC moves a
+	 * whole percent. Without these two terms no power_supply_changed() is
+	 * emitted and upower keeps stale Energy/ChargeNow values. voltage_mv is
+	 * deliberately omitted: it jitters by a few mV on every poll and would
+	 * cause an uevent storm with no userspace benefit.
+	 */
 	changed = !bat->valid || !bat->present || bat->capacity != capacity ||
+		  bat->charge_mah != charge || bat->full_mah != full ||
 		  (bat->current_ma > 0) != ((s16)current_ma > 0) ||
 		  (bat->current_ma < 0) != ((s16)current_ma < 0) ||
 		  bat->alarm != alarm;
