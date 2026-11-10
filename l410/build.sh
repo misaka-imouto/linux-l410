@@ -25,6 +25,7 @@
 # Install it with install-kernel.sh from the l410-mainline repository, or by hand: copy Image,
 # l410.dtb, initrd.img and boot.cfg to /boot/l410/ and unpack modules.tar.gz in /.
 set -e
+export PATH="$PATH:/usr/sbin:/sbin"
 TREE=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 OUT=$TREE/../l410-build
 JOBS=$(nproc)

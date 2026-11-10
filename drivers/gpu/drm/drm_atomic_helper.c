@@ -1954,9 +1954,11 @@ void drm_atomic_helper_wait_for_flip_done(struct drm_device *dev,
 			continue;
 
 		ret = wait_for_completion_timeout(&commit->flip_done, 10 * HZ);
-		if (ret == 0)
+		if (ret == 0) {
 			drm_err(dev, "[CRTC:%d:%s] flip_done timed out\n",
 				crtc->base.id, crtc->name);
+			complete_all(&commit->flip_done);
+		}
 	}
 
 	if (state->fake_commit)
@@ -2410,9 +2412,11 @@ static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 	 */
 	ret = wait_for_completion_interruptible_timeout(&stall_commit->cleanup_done,
 							10*HZ);
-	if (ret == 0)
+	if (ret == 0) {
 		drm_err(crtc->dev, "[CRTC:%d:%s] cleanup_done timed out\n",
 			crtc->base.id, crtc->name);
+		complete_all(&stall_commit->cleanup_done);
+	}
 
 	drm_crtc_commit_put(stall_commit);
 

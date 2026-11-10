@@ -918,11 +918,13 @@ static void kirin_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct kirin_dss *k = to_kirin(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
 	bool hw_on = k->hw_on;
+	bool was_ldi_pending = false;
 
 	if (hw_on) {
 		kirin_mutex_unlock(k);
 		if (k->ldi_pending) {
 			/* first frame after power-up is programmed: start scanning out */
+			was_ldi_pending = true;
 			k->ldi_pending = false;
 			kirin_ldi_enable(k);
 			kirin_backlight_on_later(k, 50);
@@ -934,7 +936,15 @@ static void kirin_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (event) {
 		crtc->state->event = NULL;
 		spin_lock_irq(&crtc->dev->event_lock);
-		if (hw_on && crtc->state->active && drm_crtc_vblank_get(crtc) == 0)
+		/*
+		 * On initial power-up / modeset frame (was_ldi_pending), scanout has
+		 * just started, vbl_est is 0 and the first interrupt is not yet stable.
+		 * Send the completion event immediately to unblock the atomic commit
+		 * and prevent a 10s flip_done timeout. Subsequent normal pageflips
+		 * will arm the vblank event as usual.
+		 */
+		if (hw_on && crtc->state->active && !was_ldi_pending &&
+		    drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, event);
 		else
 			drm_crtc_send_vblank_event(crtc, event);

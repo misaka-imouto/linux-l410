@@ -76,6 +76,8 @@ int drm_crtc_commit_wait(struct drm_crtc_commit *commit)
 	ret = wait_for_completion_timeout(&commit->hw_done, timeout);
 	if (!ret) {
 		drm_err(commit->crtc->dev, "hw_done timed out\n");
+		complete_all(&commit->hw_done);
+		complete_all(&commit->flip_done);
 		return -ETIMEDOUT;
 	}
 
@@ -86,6 +88,7 @@ int drm_crtc_commit_wait(struct drm_crtc_commit *commit)
 	ret = wait_for_completion_timeout(&commit->flip_done, timeout);
 	if (!ret) {
 		drm_err(commit->crtc->dev, "flip_done timed out\n");
+		complete_all(&commit->flip_done);
 		return -ETIMEDOUT;
 	}
 
