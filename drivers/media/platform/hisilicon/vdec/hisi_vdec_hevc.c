@@ -917,7 +917,6 @@ static int hivdec_hevc_run(struct hivdec_ctx *ctx)
 	u32 size = vb2_get_plane_payload(&src->vb2_buf, 0);
 	u32 *msg, *head, i, k, n, used = 0, ystride, cfg0, cfg1, mvsize, pitch, fmt_h;
 	u32 log2_min_cb, log2_min_tb, max_cu_depth, slot, nsc;
-	bool abs_off;
 	int ret = 0;
 
 	if (req)
@@ -1004,30 +1003,49 @@ static int hivdec_hevc_run(struct hivdec_ctx *ctx)
 			ret = -EINVAL;
 			goto out;
 		}
-		abs_off = true;
-		for (k = 0; k < n && abs_off; k++) {
-			u32 hi = k + 1 < nsc ? h->sc[k + 1] : size;
-
-			if (sps_arr[k].data_byte_offset <= h->sc[k] + 3 ||
-			    sps_arr[k].data_byte_offset >= hi)
-				abs_off = false;
-		}
 		for (k = 0; k < n; k++) {
 			const struct v4l2_ctrl_hevc_slice_params *sp = &sps_arr[k];
 			u32 nal = h->sc[k] + 3, end = k + 1 < nsc ? h->sc[k + 1] : size;
-			u32 roff = abs_off ? sp->data_byte_offset - nal : sp->data_byte_offset - 3;
-			u32 rbsp, dummy;
+			u32 rbsp, dummy, roff = 0;
+			struct hevc_bits b;
+			int parsed;
 
-			if (!abs_off && sp->data_byte_offset < 3) {
-				ret = -EINVAL;
-				goto out;
-			}
 			if (used + (end - nal) + 64 > h->stream.size) {
 				ret = -ENOSPC;
 				goto out;
 			}
 			h->slices[k].offset = used;
 			rbsp = hevc_nal_to_rbsp(h->stream.cpu + used, data + nal, end - nal, 0, &dummy);
+
+			/*
+			 * Parse slice segment header to determine the exact RBSP
+			 * byte offset of slice_segment_data(). Frameworks have differing
+			 * conventions for data_byte_offset (relative to NAL header,
+			 * relative to start code, or relative to buffer start); parsing
+			 * directly from the bitstream is unambiguous and robust.
+			 */
+			b.p = h->stream.cpu + used;
+			b.len = rbsp;
+			b.pos = 0;
+			b.error = false;
+			parsed = hevc_parse_slice(&b, sps, pps, dp, pic.nctbs, indep, &h->fsp[k]);
+			if (parsed > 0 && parsed < rbsp) {
+				roff = parsed;
+			} else {
+				/* Fallback heuristics if bitstream header parse failed */
+				if (sp->data_byte_offset >= nal + 2 && sp->data_byte_offset < end)
+					roff = sp->data_byte_offset - nal;
+				else if (sp->data_byte_offset >= 2 && sp->data_byte_offset < rbsp)
+					roff = sp->data_byte_offset;
+				else if (sp->data_byte_offset > 3 && sp->data_byte_offset - 3 < rbsp)
+					roff = sp->data_byte_offset - 3;
+				else
+					roff = 2;
+			}
+
+			if (!(sp->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT))
+				indep = sp;
+
 			if (roff >= rbsp) {
 				ret = -EINVAL;
 				goto out;
@@ -1035,9 +1053,9 @@ static int hivdec_hevc_run(struct hivdec_ctx *ctx)
 			h->slices[k].data_byte = roff;
 			h->slices[k].bits = hevc_payload_bits(h->stream.cpu + used + roff, rbsp - roff);
 			if (vdec->debug > 1)
-				dev_info(vdec->dev, "  slice %u: nal %u..%u rbsp %u data %u bits %u addr %u%s\n",
-					 k, nal, end, rbsp, roff, h->slices[k].bits,
-					 sp->slice_segment_addr, abs_off ? "" : " (rel)");
+				dev_info(vdec->dev, "  slice %u: nal %u..%u rbsp %u data %u (parsed %d, sp %u) bits %u addr %u\n",
+					 k, nal, end, rbsp, roff, parsed, sp->data_byte_offset,
+					 h->slices[k].bits, sp->slice_segment_addr);
 			memset(h->stream.cpu + used + rbsp, 0, 32);
 			used = ALIGN(used + rbsp + 32, 64);
 		}
@@ -1141,6 +1159,7 @@ static int hivdec_hevc_run(struct hivdec_ctx *ctx)
 
 	/* slice messages */
 	slot = HIVDEC_SLOT_SLICE0;
+	indep = NULL;
 	for (k = 0; k < n; k++) {
 		const struct v4l2_ctrl_hevc_slice_params *sp = &sps_arr[k];
 		u32 start_ts = h->rs2ts[min(sp->slice_segment_addr, pic.nctbs - 1)];
