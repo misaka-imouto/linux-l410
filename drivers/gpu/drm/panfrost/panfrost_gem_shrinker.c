@@ -7,6 +7,7 @@
  */
 
 #include <linux/list.h>
+#include <linux/fs.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -14,6 +15,12 @@
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
+
+static bool panfrost_bo_is_user_mapped(struct drm_gem_object *obj)
+{
+	return obj->filp && file_inode(obj->filp)->i_mapping &&
+	       mapping_mapped(file_inode(obj->filp)->i_mapping);
+}
 
 static unsigned long
 panfrost_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc)
@@ -26,7 +33,8 @@ panfrost_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc
 		return 0;
 
 	list_for_each_entry(shmem, &pfdev->shrinker_list, madv_list) {
-		if (drm_gem_shmem_is_purgeable(shmem))
+		if (drm_gem_shmem_is_purgeable(shmem) &&
+		    !panfrost_bo_is_user_mapped(&shmem->base))
 			count += shmem->base.size >> PAGE_SHIFT;
 	}
 
@@ -46,6 +54,9 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 
 	if (!mutex_trylock(&bo->mappings.lock))
 		return false;
+
+	if (panfrost_bo_is_user_mapped(obj))
+		goto unlock_mappings;
 
 	if (!dma_resv_trylock(shmem->base.resv))
 		goto unlock_mappings;
@@ -75,6 +86,7 @@ panfrost_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
 		if (freed >= sc->nr_to_scan)
 			break;
 		if (drm_gem_shmem_is_purgeable(shmem) &&
+		    !panfrost_bo_is_user_mapped(&shmem->base) &&
 		    panfrost_gem_purge(&shmem->base)) {
 			freed += shmem->base.size >> PAGE_SHIFT;
 			list_del_init(&shmem->madv_list);
