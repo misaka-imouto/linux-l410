@@ -153,5 +153,23 @@ linux /boot/l410/Image $CMDLINE
 initrd /boot/l410/initrd.img
 devicetree /boot/l410/l410.dtb
 EOF
+
+# Record exactly which files were produced together.  install-kernel.sh checks
+# these sums before installing; the Image and modules.tar.gz must never come
+# from different builds (a mismatched module BTF breaks libbpf/scx_lavd).
+(
+	cd "$B"
+	set -- Image l410.dtb initrd.img boot.cfg kver config
+	if [ $MODULES = 1 ]; then
+		set -- "$@" modules.tar.gz
+	fi
+	sha256sum "$@" > sha256sums
+)
+{
+	echo "kernel: $KVER"
+	echo "git: $(git -C "$TREE" rev-parse HEAD 2>/dev/null || echo unknown)"
+	echo "cc: $($CC --version 2>/dev/null | head -1)"
+	echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$B/build-info"
 echo "bundle: $B ($KVER)"
 ls -l "$B"
