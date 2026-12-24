@@ -940,7 +940,13 @@ retry:
 		 * the operation succeeded and there is no need to keep looping.
 		 */
 		if (cmd_index >= 0 && is_cmd_working_done((uint32_t)cmd_index)) {
-			tlogi("cmd %d completed by TEE despite PREEMPTED, exit loop\n", cmd_index);
+			/*
+			 * TEE finishing the command in the window between the
+			 * PREEMPTED exit and the retry is the normal way the
+			 * command completes; smc_svc_thread does this on every
+			 * 100 ms heartbeat.  Do not log it as info at boot.
+			 */
+			tlogd("cmd %d completed by TEE despite PREEMPTED, exit loop\n", cmd_index);
 			secret->exit = SMC_EXIT_NORMAL;
 			goto out;
 		}

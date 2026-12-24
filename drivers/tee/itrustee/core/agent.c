@@ -1149,8 +1149,9 @@ int tc_ns_unregister_agent(unsigned int agent_id, unsigned int nsid, unsigned in
 		tlogi("unregister agent(0x%x, 0x%x, 0x%x) success, but agent buffer is used in tee\n",
 			agent_id, nsid, vmid);
 	} else {
+		tloge("unregister agent(0x%x, 0x%x, 0x%x) failed, TEE ret=0x%x\n",
+		      agent_id, nsid, vmid, ret);
 		ret = -EPERM;
-		tloge("unregister agent(0x%x, 0x%x, 0x%x) failed\n", agent_id, nsid, vmid);
 	}
 	put_agent_event(event_data);
 	mailbox_free(mb_pack);
