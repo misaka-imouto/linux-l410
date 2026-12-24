@@ -25,6 +25,7 @@
 # Install it with install-kernel.sh from the l410-mainline repository, or by hand: copy Image,
 # l410.dtb, initrd.img and boot.cfg to /boot/l410/ and unpack modules.tar.gz in /.
 set -e
+umask 022
 export PATH="$PATH:/usr/sbin:/sbin"
 TREE=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 OUT=$TREE/../l410-build
@@ -105,6 +106,8 @@ if [ $MODULES = 1 ]; then
 	rm -rf "$OUT/modroot"
 	"${MK[@]}" -s INSTALL_MOD_PATH="$OUT/modroot" INSTALL_MOD_STRIP=1 modules_install
 	rm -f "$OUT/modroot/lib/modules/$KVER/build" "$OUT/modroot/lib/modules/$KVER/source"
+	# make the installed tree readable regardless of the caller's umask
+	chmod -R u+rwX,go+rX "$OUT/modroot"
 	tar -czf "$B/modules.tar.gz" -C "$OUT/modroot" "lib/modules/$KVER"
 fi
 
