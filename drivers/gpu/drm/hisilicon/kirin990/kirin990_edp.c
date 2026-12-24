@@ -481,11 +481,16 @@ static int kirin_edp_gpio(struct kirin_dss *k, const char *name, bool running,
 	if (IS_ERR(d))
 		return dev_err_probe(dev, PTR_ERR(d), "%s GPIO\n", name);
 	if (running) {
-		if (gpiod_get_direction(d) != 0)
-			drm_warn(&k->drm, "%s GPIO is not an output\n", name);
 		val = gpiod_get_value_cansleep(d);
 		if (val < 0)
 			return dev_err_probe(dev, val, "%s GPIO\n", name);
+		/*
+		 * UEFI leaves bridge-1v2/1v8 as inputs even while the panel is
+		 * lit; take them over as outputs at the level they have now.
+		 */
+		if (gpiod_get_direction(d) != 0)
+			drm_dbg_driver(&k->drm, "%s GPIO is not an output, taking over at %d\n",
+				       name, val);
 		gpiod_direction_output(d, val);
 	}
 	drm_dbg_driver(&k->drm, "%s GPIO %d\n", name, val);

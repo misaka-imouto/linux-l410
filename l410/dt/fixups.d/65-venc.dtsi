@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-// Video encoder: hisi-venc manages its private SMMU internally via io-pgtable;
-// drop the firmware DT's generic IOMMU link to the unprobed hisi-smmu-lpae so
-// driver core does not defer the probe.
+// Video codecs: hisi-venc and hisi-vdec both manage their private SMMU
+// internally via io-pgtable; drop the firmware DT's generic IOMMU link to the
+// unprobed hisi-smmu-lpae so driver core does not defer the probe (vdec used to
+// wait for the deferred-probe timeout before the link was ignored).
 &{/venc} {
 	/delete-property/ iommus;
 
@@ -19,4 +20,8 @@
 		  &{/clocks@0/media2_crgctrl@0xE9300000/clk_atdiv_venc}>;
 	clock-names = "clk_venc", "clk_venc1", "clkgt_venc",
 		      "aclk_venc", "pclk_venc", "clk_vencfreq", "clk_atdiv_venc";
+};
+
+&{/vdec} {
+	/delete-property/ iommus;
 };

@@ -21,6 +21,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
@@ -360,6 +361,15 @@ static int echub_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	i2c_set_clientdata(client, ec);
+
+	/*
+	 * The EC and its MFD children (battery, LED) do no DMA, but they have
+	 * OF nodes and the platform bus calls of_dma_configure() before probe,
+	 * which warns "DMA mask not set" unless the parent has one to inherit.
+	 * Use the legacy 32-bit default that of_dma_configure() would pick.
+	 */
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
 
 	ret = huawei_echub_read_u8(ec, ECHUB_REG_INFO, ECHUB_INFO_BAT_RSOC);
 	if (ret < 0)

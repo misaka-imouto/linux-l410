@@ -46,13 +46,21 @@ static int i2c_hid_of_power_up(struct i2chid_ops *ops)
 {
 	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
 	struct device *dev = &ihid_of->client->dev;
-	int ret;
+	int ret, i;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(ihid_of->supplies),
-				    ihid_of->supplies);
-	if (ret) {
-		dev_warn(dev, "Failed to enable supplies: %d\n", ret);
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(ihid_of->supplies); i++) {
+		if (!ihid_of->supplies[i].consumer)
+			continue;
+		ret = regulator_enable(ihid_of->supplies[i].consumer);
+		if (ret) {
+			dev_warn(dev, "Failed to enable %s supply: %d\n",
+				 ihid_of->supplies[i].supply, ret);
+			while (i--) {
+				if (ihid_of->supplies[i].consumer)
+					regulator_disable(ihid_of->supplies[i].consumer);
+			}
+			return ret;
+		}
 	}
 
 	if (ihid_of->post_power_delay_ms)
@@ -68,10 +76,13 @@ static int i2c_hid_of_power_up(struct i2chid_ops *ops)
 static void i2c_hid_of_power_down(struct i2chid_ops *ops)
 {
 	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
+	int i;
 
 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(ihid_of->supplies),
-			       ihid_of->supplies);
+	for (i = ARRAY_SIZE(ihid_of->supplies); i > 0; i--) {
+		if (ihid_of->supplies[i - 1].consumer)
+			regulator_disable(ihid_of->supplies[i - 1].consumer);
+	}
 }
 
 static int i2c_hid_of_probe(struct i2c_client *client)
@@ -80,7 +91,7 @@ static int i2c_hid_of_probe(struct i2c_client *client)
 	struct i2c_hid_of *ihid_of;
 	u16 hid_descriptor_address;
 	u32 quirks = 0;
-	int ret;
+	int ret, i;
 	u32 val;
 
 	ihid_of = devm_kzalloc(dev, sizeof(*ihid_of), GFP_KERNEL);
@@ -118,12 +129,25 @@ static int i2c_hid_of_probe(struct i2c_client *client)
 	if (IS_ERR(ihid_of->reset_gpio))
 		return PTR_ERR(ihid_of->reset_gpio);
 
-	ihid_of->supplies[0].supply = "vdd";
-	ihid_of->supplies[1].supply = "vddl";
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ihid_of->supplies),
-				      ihid_of->supplies);
-	if (ret)
-		return ret;
+	/*
+	 * The supplies are optional: the L410 keyboard and touchpad have no
+	 * controllable VDD/VDDL regulators in their device tree, and requesting
+	 * them with devm_regulator_bulk_get() only attaches dummy regulators and
+	 * logs "supply ... not found, using dummy regulator" at every boot.
+	 */
+	for (i = 0; i < ARRAY_SIZE(ihid_of->supplies); i++) {
+		static const char * const supply_names[] = { "vdd", "vddl" };
+		struct regulator *reg;
+
+		ihid_of->supplies[i].supply = supply_names[i];
+		reg = devm_regulator_get_optional(dev, supply_names[i]);
+		if (IS_ERR(reg)) {
+			if (PTR_ERR(reg) != -ENODEV)
+				return PTR_ERR(reg);
+			reg = NULL;
+		}
+		ihid_of->supplies[i].consumer = reg;
+	}
 
 	if (device_property_read_bool(dev, "touchscreen-inverted-x"))
 		quirks |= HID_QUIRK_X_INVERT;
