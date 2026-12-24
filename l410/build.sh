@@ -174,5 +174,6 @@ EOF
 	echo "cc: $($CC --version 2>/dev/null | head -1)"
 	echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$B/build-info"
+chmod 644 "$B/sha256sums" "$B/build-info"
 echo "bundle: $B ($KVER)"
 ls -l "$B"
