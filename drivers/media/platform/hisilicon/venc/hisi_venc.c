@@ -127,6 +127,8 @@ MODULE_PARM_DESC(smmu_bypass, "enable SMMU global bypass and use physical DMA-co
 
 static const u32 hivenc_raw_fmts[] = {
 	V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_NV21,
+	V4L2_PIX_FMT_YUV420,
 };
 
 static const u32 hivenc_coded_fmts[] = {
@@ -1041,9 +1043,19 @@ static void hivenc_device_run(void *priv)
 	u32 width = ctx->out_q.width;
 	u32 height = ctx->out_q.height;
 	u32 y_stride = ctx->out_q.bytesperline;
+	u32 c_stride = (ctx->out_q.fourcc == V4L2_PIX_FMT_YUV420) ?
+		       (y_stride / 2) : y_stride;
 	u32 rec_stride = ALIGN(width, 64);
-	u32 rec_size = rec_stride * ALIGN(height, 16) * 3 / 2;
-	u64 src_y_iova, src_c_iova, strm_iova;
+	u32 rec_h = ALIGN(height, 64);
+	u32 rec_size = rec_stride * rec_h * 3 / 2;
+	u32 pme_stride = ALIGN(ALIGN(width, 64) / 4, 64);
+	u32 pme_size = ALIGN(pme_stride * (rec_h / 4), PAGE_SIZE);
+	u32 pmei_size = ALIGN(max_t(u32, 128 * 1024,
+				    (rec_stride / 64) * (rec_h / 64) * 128),
+			      PAGE_SIZE);
+	u32 work_size = 2 * pme_size + 2 * pmei_size + 512 * 1024 + 512 * 1024 + 256 * 1024;
+	u32 strfmt = 0;
+	u64 src_y_iova, src_c_iova, src_v_iova = 0, strm_iova;
 	u64 rec_y_iova, rec_c_iova;
 	u64 ref_y_iova = 0, ref_c_iova = 0;
 	bool is_idr;
@@ -1083,7 +1095,13 @@ static void hivenc_device_run(void *priv)
 
 	rec_idx = ctx->cur_rec_idx;
 	ref_idx = rec_idx ^ 1;
-	if (!ctx->rec_buf[0].vaddr) {
+	if (!ctx->rec_buf[0].vaddr || ctx->rec_buf[0].size < rec_size ||
+	    ctx->work_buf.size < work_size) {
+		hivenc_aux_free(venc, &ctx->work_buf);
+		hivenc_aux_free(venc, &ctx->ptr_buf);
+		hivenc_aux_free(venc, &ctx->rec_buf[1]);
+		hivenc_aux_free(venc, &ctx->rec_buf[0]);
+
 		ret = hivenc_aux_alloc(venc, &ctx->rec_buf[0], rec_size);
 		if (ret)
 			goto err_pm;
@@ -1099,7 +1117,7 @@ static void hivenc_device_run(void *priv)
 			goto err_pm;
 		}
 		/* Dedicated non-overlapping work pool (PME/NBI/PMEINFO/QPG/etc.) */
-		ret = hivenc_aux_alloc(venc, &ctx->work_buf, 2 * 1024 * 1024);
+		ret = hivenc_aux_alloc(venc, &ctx->work_buf, work_size);
 		if (ret) {
 			hivenc_aux_free(venc, &ctx->ptr_buf);
 			hivenc_aux_free(venc, &ctx->rec_buf[1]);
@@ -1110,23 +1128,30 @@ static void hivenc_device_run(void *priv)
 	}
 	memset(ctx->ptr_buf.vaddr, 0, 128);
 
+	if (ctx->out_q.fourcc == V4L2_PIX_FMT_NV21)
+		strfmt = 1u << 10;	/* YUV420 semi-planar VU (package_sel=1) */
+	else if (ctx->out_q.fourcc == V4L2_PIX_FMT_YUV420)
+		strfmt = 3u << 6;	/* YUV420 planar I420 (str_fmt=3) */
+
 	if (smmu_bypass) {
 		src_y_iova = ctx->rec_buf[0].dma;
 		src_c_iova = src_y_iova + y_stride * height;
+		src_v_iova = src_c_iova + (y_stride / 2) * (height / 2);
 		rec_y_iova = ctx->rec_buf[1].dma;
-		rec_c_iova = rec_y_iova + rec_stride * ALIGN(height, 16);
+		rec_c_iova = rec_y_iova + rec_stride * rec_h;
 		strm_iova = ctx->rec_buf[1].dma;
 	} else {
 		src_y_iova = sbuf->map.iova;
 		src_c_iova = src_y_iova + y_stride * height;
+		src_v_iova = src_c_iova + (y_stride / 2) * (height / 2);
 		strm_iova = dbuf->map.iova;
 
 		rec_y_iova = ctx->rec_buf[rec_idx].map.iova;
-		rec_c_iova = rec_y_iova + rec_stride * ALIGN(height, 16);
+		rec_c_iova = rec_y_iova + rec_stride * rec_h;
 
 		if (ctx->has_ref) {
 			ref_y_iova = ctx->rec_buf[ref_idx].map.iova;
-			ref_c_iova = ref_y_iova + rec_stride * ALIGN(height, 16);
+			ref_c_iova = ref_y_iova + rec_stride * rec_h;
 		}
 	}
 	venc->irq_scanned = false;
@@ -1143,9 +1168,10 @@ static void hivenc_device_run(void *priv)
 
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRC_YADDR_L, src_y_iova);
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRC_CADDR_L, src_c_iova);
+	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRC_VADDR_L, src_v_iova);
 	/* STRIDE: chroma stride in the low half, luma stride in the high half */
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_STRIDE,
-		   (y_stride & 0xffff) | ((y_stride & 0xffff) << 16));
+		   (c_stride & 0xffff) | ((y_stride & 0xffff) << 16));
 
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REC_YADDR_L, rec_y_iova);
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REC_CADDR_L, rec_c_iova);
@@ -1186,19 +1212,20 @@ static void hivenc_device_run(void *priv)
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_DBLKCFG, 0);
 
 	/*
-	 * Carve separate non-overlapping IOVA regions out of ctx->work_buf (2 MiB)
-	 * so PME/NBI/PMEINFO/QPG/header writes NEVER clobber rec_buf[0..1] pixels!
+	 * Carve separate non-overlapping IOVA regions out of ctx->work_buf
+	 * (dynamically sized for up to 4K) so PME/NBI/PMEINFO/QPG/header
+	 * writes NEVER clobber rec_buf[0..1] pixels!
 	 */
 	{
 		u64 wbase = smmu_bypass ? ctx->work_buf.dma : ctx->work_buf.map.iova;
-		u64 pme_st = wbase + (rec_idx ? 0x080000 : 0x000000);
-		u64 pme_ld = wbase + (ref_idx ? 0x080000 : 0x000000);
-		u64 pmei_st = wbase + (rec_idx ? 0x120000 : 0x100000);
-		u64 pmei_ld = wbase + (ref_idx ? 0x120000 : 0x100000);
-		u64 nbi_buf = wbase + 0x140000;
-		u64 qpg_buf = wbase + 0x180000;
-		u64 scratch = wbase + 0x1c0000;
-		u32 pme_stride = ALIGN(ALIGN(width, 64) / 4, 64);
+		u64 pme_st = wbase + (rec_idx ? pme_size : 0);
+		u64 pme_ld = wbase + (ref_idx ? pme_size : 0);
+		u64 pmei_base = wbase + 2 * pme_size;
+		u64 pmei_st = pmei_base + (rec_idx ? pmei_size : 0);
+		u64 pmei_ld = pmei_base + (ref_idx ? pmei_size : 0);
+		u64 nbi_buf = pmei_base + 2 * pmei_size;
+		u64 qpg_buf = nbi_buf + 512 * 1024;
+		u64 scratch = qpg_buf + 512 * 1024;
 
 		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_LLILD_ADDR_L, scratch);
 		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_TUNLCELL_ADDR_L, scratch);
@@ -1236,8 +1263,8 @@ static void hivenc_device_run(void *priv)
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRPTRADDR_L,
 		       (smmu_bypass ? ctx->ptr_buf.dma : ctx->ptr_buf.map.iova) + 64);
 
-	/* linear 8-bit stream format, CAVLC, single slice */
-	vedu_write(venc, VEDU_REG_VEDU_VCPI_STRFMT, 0);
+	/* linear 8-bit stream format, single slice */
+	vedu_write(venc, VEDU_REG_VEDU_VCPI_STRFMT, strfmt);
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_VLC_CONFIG, 0);
 	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRPARA, 1);
 	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRSTRM0, 0);
@@ -1332,6 +1359,7 @@ static void hivenc_device_run(void *priv)
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_MODE,
 			   hivenc_vcpu_mode(ctx, is_idr) | mode_extra);
 	}
+	vedu_write(venc, VEDU_REG_VEDU_VCPI_STRFMT, strfmt);
 	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
 	vedu_write(venc, VEDU_REG_VEDU_VLCST_DESCRIPTOR, is_idr ? 1 : 0);
 	if (ctx->proto == HIVENC_PROTO_H264)
@@ -1370,7 +1398,8 @@ static void hivenc_device_run(void *priv)
 	case 3:
 		vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 1);
 		udelay(10);
-		vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_STRFMT, strfmt);
+	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_START, 0);
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_START, 1);
 		break;
@@ -1396,13 +1425,16 @@ err_pm:
 
 /* ------------------------------------------------------------------ vb2 */
 
-static int hivenc_buf_init(struct vb2_buffer *vb)
+static int hivenc_buf_map(struct vb2_buffer *vb)
 {
 	struct hivenc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
 	struct hivenc_mapping *map;
 	bool *mapped;
 	int ret;
+
+	if (!sgt)
+		return -EINVAL;
 
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		map = &vb2_to_hivenc_src(vb)->map;
@@ -1411,6 +1443,9 @@ static int hivenc_buf_init(struct vb2_buffer *vb)
 		map = &vb2_to_hivenc_dst(vb)->map;
 		mapped = &vb2_to_hivenc_dst(vb)->mapped;
 	}
+	if (*mapped)
+		return 0;
+
 	ret = hivenc_mmu_map_sgt(ctx->dev, sgt, vb2_plane_size(vb, 0), map);
 	if (ret)
 		return ret;
@@ -1418,7 +1453,7 @@ static int hivenc_buf_init(struct vb2_buffer *vb)
 	return 0;
 }
 
-static void hivenc_buf_cleanup(struct vb2_buffer *vb)
+static void hivenc_buf_unmap(struct vb2_buffer *vb)
 {
 	struct hivenc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 
@@ -1435,6 +1470,18 @@ static void hivenc_buf_cleanup(struct vb2_buffer *vb)
 			hivenc_mmu_unmap(ctx->dev, &b->map);
 		b->mapped = false;
 	}
+}
+
+static int hivenc_buf_init(struct vb2_buffer *vb)
+{
+	if (vb->memory == VB2_MEMORY_DMABUF)
+		return 0;
+	return hivenc_buf_map(vb);
+}
+
+static void hivenc_buf_cleanup(struct vb2_buffer *vb)
+{
+	hivenc_buf_unmap(vb);
 }
 
 static int hivenc_queue_setup(struct vb2_queue *vq,
@@ -1460,7 +1507,16 @@ static int hivenc_buf_prepare(struct vb2_buffer *vb)
 	if (vb2_plane_size(vb, 0) < q_data->sizeimage)
 		return -EINVAL;
 
+	if (vb->memory == VB2_MEMORY_DMABUF)
+		return hivenc_buf_map(vb);
+
 	return 0;
+}
+
+static void hivenc_buf_finish(struct vb2_buffer *vb)
+{
+	if (vb->memory == VB2_MEMORY_DMABUF)
+		hivenc_buf_unmap(vb);
 }
 
 static void hivenc_buf_queue(struct vb2_buffer *vb)
@@ -1511,6 +1567,7 @@ static const struct vb2_ops hivenc_qops = {
 	.buf_init = hivenc_buf_init,
 	.buf_cleanup = hivenc_buf_cleanup,
 	.buf_prepare = hivenc_buf_prepare,
+	.buf_finish = hivenc_buf_finish,
 	.buf_queue = hivenc_buf_queue,
 	.start_streaming = hivenc_start_streaming,
 	.stop_streaming = hivenc_stop_streaming,
@@ -1615,7 +1672,10 @@ static int hivenc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	pix->num_planes = 1;
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		pix->pixelformat = V4L2_PIX_FMT_NV12;
+		if (pix->pixelformat != V4L2_PIX_FMT_NV12 &&
+		    pix->pixelformat != V4L2_PIX_FMT_NV21 &&
+		    pix->pixelformat != V4L2_PIX_FMT_YUV420)
+			pix->pixelformat = V4L2_PIX_FMT_NV12;
 		pix->plane_fmt[0].bytesperline = ALIGN(width, 64);
 		pix->plane_fmt[0].sizeimage = pix->plane_fmt[0].bytesperline * height * 3 / 2;
 	} else {
@@ -1623,7 +1683,7 @@ static int hivenc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			pix->pixelformat = V4L2_PIX_FMT_H264;
 		pix->plane_fmt[0].bytesperline = 0;
 		pix->plane_fmt[0].sizeimage = clamp_t(u32, width * height,
-						      512 * 1024, 4 * 1024 * 1024);
+						      512 * 1024, 8 * 1024 * 1024);
 	}
 	return 0;
 }
@@ -1725,10 +1785,38 @@ static int hivenc_encoder_cmd(struct file *file, void *fh,
 	return 0;
 }
 
+static int hivenc_enum_framesizes(struct file *file, void *priv,
+				  struct v4l2_frmsizeenum *fsize)
+{
+	if (fsize->index != 0)
+		return -EINVAL;
+
+	switch (fsize->pixel_format) {
+	case V4L2_PIX_FMT_NV12:
+	case V4L2_PIX_FMT_NV21:
+	case V4L2_PIX_FMT_YUV420:
+	case V4L2_PIX_FMT_H264:
+	case V4L2_PIX_FMT_HEVC:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fsize->stepwise.min_width = HIVENC_MIN_WIDTH;
+	fsize->stepwise.max_width = HIVENC_MAX_WIDTH;
+	fsize->stepwise.step_width = 2;
+	fsize->stepwise.min_height = HIVENC_MIN_HEIGHT;
+	fsize->stepwise.max_height = HIVENC_MAX_HEIGHT;
+	fsize->stepwise.step_height = 2;
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops hivenc_ioctl_ops = {
 	.vidioc_querycap = hivenc_querycap,
 	.vidioc_enum_fmt_vid_cap = hivenc_enum_fmt_vid_cap,
 	.vidioc_enum_fmt_vid_out = hivenc_enum_fmt_vid_out,
+	.vidioc_enum_framesizes = hivenc_enum_framesizes,
 	.vidioc_g_fmt_vid_cap_mplane = hivenc_g_fmt,
 	.vidioc_g_fmt_vid_out_mplane = hivenc_g_fmt,
 	.vidioc_try_fmt_vid_cap_mplane = hivenc_try_fmt,
@@ -1770,10 +1858,12 @@ static int hivenc_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctx->force_key_frame = true;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
+	case V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP:
 		ctx->qp = ctrl->val;
 		ctx->rc_qp = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
+	case V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP:
 		ctx->p_qp = ctrl->val;
 		break;
 	default:
@@ -1790,7 +1880,7 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls.handler;
 
-	v4l2_ctrl_handler_init(hdl, 12);
+	v4l2_ctrl_handler_init(hdl, 16);
 
 	ctx->ctrls.bitrate = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
 					       V4L2_CID_MPEG_VIDEO_BITRATE,
@@ -1811,6 +1901,12 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 	ctx->ctrls.p_qp = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
 					    V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
 					    10, 51, 1, 28);
+	ctx->ctrls.hevc_qp = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
+					       V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,
+					       10, 51, 1, 26);
+	ctx->ctrls.hevc_p_qp = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
+						 V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP,
+						 10, 51, 1, 28);
 	ctx->ctrls.h264_profile = v4l2_ctrl_new_std_menu(hdl, &hivenc_ctrl_ops,
 							 V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 							 V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
@@ -1819,6 +1915,14 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 						       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
 						       V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
 						       0, V4L2_MPEG_VIDEO_H264_LEVEL_4_1);
+	ctx->ctrls.hevc_profile = v4l2_ctrl_new_std_menu(hdl, &hivenc_ctrl_ops,
+							 V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+							 V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+							 0, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	ctx->ctrls.hevc_level = v4l2_ctrl_new_std_menu(hdl, &hivenc_ctrl_ops,
+						       V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+						       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1,
+						       0, V4L2_MPEG_VIDEO_HEVC_LEVEL_4);
 
 	if (hdl->error) {
 		int err = hdl->error;

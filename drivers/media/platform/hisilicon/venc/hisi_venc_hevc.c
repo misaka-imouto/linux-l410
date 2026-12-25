@@ -87,6 +87,7 @@ static size_t bs_get_byte_count(struct bitstream *bs)
 static size_t hivenc_hevc_build_vps(struct hivenc_ctx *ctx, u8 *buf, size_t max_len)
 {
 	struct bitstream bs;
+	u8 level_idc = (ctx->out_q.width * ctx->out_q.height > 2097152) ? 153 : 120;
 
 	bs_init(&bs, buf, max_len);
 
@@ -113,7 +114,7 @@ static size_t hivenc_hevc_build_vps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	bs_put_bit(&bs, 1);      /* general_frame_only_constraint_flag */
 	bs_put_bits(&bs, 0, 32); /* reserved flags */
 	bs_put_bits(&bs, 0, 12);
-	bs_put_bits(&bs, 120, 8);/* general_level_idc = 120 (Level 4.0) */
+	bs_put_bits(&bs, level_idc, 8);/* general_level_idc (4.0 or 5.1) */
 
 	bs_put_bit(&bs, 1);      /* vps_sub_layer_ordering_info_present_flag = 1 */
 	bs_put_ue(&bs, 1);       /* vps_max_dec_pic_buffering_minus1[0] = 1 */
@@ -142,6 +143,7 @@ static size_t hivenc_hevc_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	u32 aligned_h = ALIGN(height, min_cb_size);
 	u32 crop_right = aligned_w - width;
 	u32 crop_bottom = aligned_h - height;
+	u8 level_idc = (width * height > 2097152) ? 153 : 120;
 
 	bs_init(&bs, buf, max_len);
 
@@ -165,7 +167,7 @@ static size_t hivenc_hevc_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	bs_put_bit(&bs, 1);
 	bs_put_bits(&bs, 0, 32);
 	bs_put_bits(&bs, 0, 12);
-	bs_put_bits(&bs, 120, 8);/* general_level_idc = 120 */
+	bs_put_bits(&bs, level_idc, 8);/* general_level_idc (4.0 or 5.1) */
 
 	bs_put_ue(&bs, 0);          /* sps_seq_parameter_set_id = 0 */
 	bs_put_ue(&bs, 1);          /* chroma_format_idc: 1 = 4:2:0 */

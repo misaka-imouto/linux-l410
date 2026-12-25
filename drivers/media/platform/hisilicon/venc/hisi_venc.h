@@ -105,6 +105,8 @@ struct hivenc_ctrls {
 	struct v4l2_ctrl *h264_level;
 	struct v4l2_ctrl *hevc_profile;
 	struct v4l2_ctrl *hevc_level;
+	struct v4l2_ctrl *hevc_qp;
+	struct v4l2_ctrl *hevc_p_qp;
 	struct v4l2_ctrl *force_key_frame;
 	struct v4l2_ctrl *qp;
 	struct v4l2_ctrl *p_qp;
