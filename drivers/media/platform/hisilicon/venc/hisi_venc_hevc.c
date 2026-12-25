@@ -197,7 +197,7 @@ static size_t hivenc_hevc_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	bs_put_ue(&bs, 0);       /* log2_min_luma_transform_block_size_minus2 = 0 (4x4) */
 	bs_put_ue(&bs, 3);       /* log2_diff_max_min_luma_transform_block_size = 3 (32x32) */
 	bs_put_ue(&bs, 1);       /* max_transform_hierarchy_depth_inter = 1 */
-	bs_put_ue(&bs, 1);       /* max_transform_hierarchy_depth_intra = 1 */
+	bs_put_ue(&bs, 0);       /* max_transform_hierarchy_depth_intra = 0 (VEDU V500) */
 
 	bs_put_bit(&bs, 0);      /* scaling_list_enabled_flag = 0 */
 	bs_put_bit(&bs, 0);      /* amp_enabled_flag = 0 */
@@ -242,7 +242,7 @@ static size_t hivenc_hevc_build_pps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	bs_put_bit(&bs, 0);      /* constrained_intra_pred_flag = 0 */
 	bs_put_bit(&bs, 0);      /* transform_skip_enabled_flag = 0 */
 	bs_put_bit(&bs, 1);      /* cu_qp_delta_enabled_flag = 1 */
-	bs_put_ue(&bs, 0);       /* diff_cu_qp_delta_depth = 0 */
+	bs_put_ue(&bs, 2);       /* diff_cu_qp_delta_depth = 2 (16x16 CU, VEDU V500) */
 	bs_put_se(&bs, 0);       /* pps_cb_qp_offset = 0 */
 	bs_put_se(&bs, 0);       /* pps_cr_qp_offset = 0 */
 	bs_put_bit(&bs, 0);      /* pps_slice_chroma_qp_offsets_present_flag = 0 */
@@ -290,10 +290,10 @@ void hivenc_hevc_setup_frame(struct hivenc_ctx *ctx, bool is_idr)
 	 * HEVC NAL Header (16 bits in CABAC_GLB_CFG[31:16]):
 	 * IDR_W_RADL (type 19) -> 0x2601
 	 * TRAIL_R (type 1)     -> 0x0201
-	 * cabac_max_num_mergecand = 5 in bits [10:8]
+	 * cabac_max_num_mergecand = 2 in bits [10:8] (matching HEVC template)
 	 */
 	nal_hdr = is_idr ? 0x2601 : 0x0201;
-	vedu_write(venc, VEDU_REG_VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | (5 << 8));
+	vedu_write(venc, VEDU_REG_VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | (2 << 8));
 
 	/*
 	 * PART1: (no_output_of_prior_pics if IDR) + slice_pic_parameter_set_id.
@@ -324,9 +324,10 @@ void hivenc_hevc_setup_frame(struct hivenc_ctx *ctx, bool is_idr)
 	bs_put_bit(&bs2, 1); /* slice_sao_chroma_flag = 1 */
 	if (!is_idr) {
 		bs_put_bit(&bs2, 0); /* num_ref_idx_active_override_flag = 0 */
-		bs_put_ue(&bs2, 0);  /* five_minus_max_num_merge_cand = 0 (5 cand) */
+		bs_put_ue(&bs2, 3);  /* five_minus_max_num_merge_cand = 3 (2 cand) */
 	}
-	bs_put_se(&bs2, (int)ctx->rc_qp - 26); /* slice_qp_delta */
+	bs_put_se(&bs2, (int)(ctx->rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ ?
+			      (is_idr ? ctx->qp : ctx->p_qp) : ctx->rc_qp) - 26); /* slice_qp_delta */
 	part2_bits = bs2.bit_pos;
 
 	vedu_write(venc, VEDU_REG_VEDU_CABAC_SLCHDR_SIZE,
