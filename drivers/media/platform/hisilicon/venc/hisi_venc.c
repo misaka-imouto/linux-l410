@@ -11,6 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/panic_notifier.h>
@@ -710,11 +711,41 @@ static irqreturn_t hivenc_irq_thread(int irq, void *priv)
 			dst_buf->flags |= V4L2_BUF_FLAG_PFRAME;
 		}
 
+		/* Dynamic rate control: steer rc_qp smoothly toward bitrate / fps */
+		if (ctx->rc_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
+		    ctx->bitrate > 0 && ctx->fps_den > 0) {
+			u64 target = div_u64((u64)ctx->bitrate * ctx->fps_num,
+					     8ULL * ctx->fps_den);
+			u64 ref_target = is_idr ? (target * 5 / 2) : target;
+
+			if (ref_target < 512)
+				ref_target = 512;
+			if (bytes_encoded > ref_target * 2)
+				ctx->rc_qp = min_t(u32, ctx->rc_qp + 3, 48);
+			else if (bytes_encoded > ref_target * 5 / 4)
+				ctx->rc_qp = min_t(u32, ctx->rc_qp + 1, 48);
+			else if (bytes_encoded * 2 < ref_target)
+				ctx->rc_qp = max_t(u32, ctx->rc_qp > 2 ? ctx->rc_qp - 2 : 12, 12);
+			else if (bytes_encoded * 5 < ref_target * 4)
+				ctx->rc_qp = max_t(u32, ctx->rc_qp > 1 ? ctx->rc_qp - 1 : 12, 12);
+		}
+
 		/* Swap reconstructed buffer */
 		ctx->cur_rec_idx ^= 1;
 		ctx->has_ref = true;
 		ctx->frame_count++;
 		ctx->gop_frame_num = is_idr ? 1 : ((ctx->gop_frame_num + 1) & 0xff);
+
+		if (ctx->fh.m2m_ctx->is_draining &&
+		    v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) == 0) {
+			static const struct v4l2_event eos_ev = {
+				.type = V4L2_EVENT_EOS,
+			};
+
+			dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+			v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+			v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+		}
 
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
@@ -1020,8 +1051,17 @@ static void hivenc_device_run(void *priv)
 
 			if (hivenc_idr_template[i].reg == VEDU_REG_VEDU_VCPI_MODE) {
 				if (fix_mode) {
-					val &= ~(BIT(8) | BIT(10) | BIT(11) | BIT(16) | BIT(30));
+					val &= ~(BIT(2) | BIT(3) | BIT(6) | BIT(7) |
+						 BIT(8) | BIT(10) | BIT(11) | BIT(12) |
+						 BIT(16) | BIT(30));
 					val |= BIT(28);
+					if (ctx->proto == HIVENC_PROTO_HEVC) {
+						/* H.265: protocol=0, CABAC (bit12=0), SAO on */
+						val |= BIT(6) | BIT(7);
+					} else {
+						/* H.264: protocol=1, CAVLC (bit12=1) */
+						val |= BIT(2) | BIT(12);
+					}
 					if (is_idr)
 						val |= BIT(16);
 					else
@@ -1033,7 +1073,9 @@ static void hivenc_device_run(void *priv)
 		}
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_PICSIZE_PIX,
 			   ((width - 1) & 0xffff) | (((height - 1) & 0xffff) << 16));
-		vedu_write(venc, VEDU_REG_VEDU_VCPI_QPCFG, (ctx->qp & 0x3f) << 10);
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_QPCFG,
+			   ((ctx->rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ ?
+			     (is_idr ? ctx->qp : ctx->p_qp) : ctx->rc_qp) & 0x3f) << 10);
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMEST_STRIDE,
 			   ALIGN(ALIGN(width, 64) / 4, 64));
 		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMELD_STRIDE,
@@ -1046,6 +1088,8 @@ static void hivenc_device_run(void *priv)
 	vedu_write(venc, VEDU_REG_VEDU_VLCST_DESCRIPTOR, is_idr ? 1 : 0);
 	if (ctx->proto == HIVENC_PROTO_H264)
 		hivenc_h264_setup_frame(ctx, is_idr);
+	else
+		hivenc_hevc_setup_frame(ctx, is_idr);
 
 	if (no_start) {
 		dev_warn(venc->dev, "no_start: VEDU programmed but not started\n");
@@ -1193,6 +1237,7 @@ static int hivenc_start_streaming(struct vb2_queue *vq, unsigned int count)
 		ctx->frame_count = 0;
 		ctx->gop_frame_num = 0;
 		ctx->has_ref = false;
+		ctx->rc_qp = clamp_t(u32, ctx->qp, 12, 48);
 	}
 	return 0;
 }
@@ -1365,6 +1410,73 @@ static int hivenc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+static int hivenc_g_parm(struct file *file, void *priv,
+			 struct v4l2_streamparm *parm)
+{
+	struct hivenc_ctx *ctx = file_to_ctx(file);
+
+	if (parm->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		return -EINVAL;
+
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	parm->parm.output.timeperframe.numerator = ctx->fps_num;
+	parm->parm.output.timeperframe.denominator = ctx->fps_den;
+	return 0;
+}
+
+static int hivenc_s_parm(struct file *file, void *priv,
+			 struct v4l2_streamparm *parm)
+{
+	struct hivenc_ctx *ctx = file_to_ctx(file);
+	struct v4l2_fract *tpf = &parm->parm.output.timeperframe;
+
+	if (parm->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		return -EINVAL;
+
+	if (tpf->numerator && tpf->denominator) {
+		ctx->fps_num = tpf->numerator;
+		ctx->fps_den = tpf->denominator;
+	}
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	tpf->numerator = ctx->fps_num;
+	tpf->denominator = ctx->fps_den;
+	return 0;
+}
+
+static int hivenc_subscribe_event(struct v4l2_fh *fh,
+				  const struct v4l2_event_subscription *sub)
+{
+	switch (sub->type) {
+	case V4L2_EVENT_EOS:
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
+	case V4L2_EVENT_CTRL:
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int hivenc_encoder_cmd(struct file *file, void *fh,
+			      struct v4l2_encoder_cmd *ec)
+{
+	struct hivenc_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, fh, ec);
+	if (ret)
+		return ret;
+
+	if (ec->cmd == V4L2_ENC_CMD_STOP &&
+	    v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
+		static const struct v4l2_event eos_ev = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+	}
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops hivenc_ioctl_ops = {
 	.vidioc_querycap = hivenc_querycap,
 	.vidioc_enum_fmt_vid_cap = hivenc_enum_fmt_vid_cap,
@@ -1375,6 +1487,8 @@ static const struct v4l2_ioctl_ops hivenc_ioctl_ops = {
 	.vidioc_try_fmt_vid_out_mplane = hivenc_try_fmt,
 	.vidioc_s_fmt_vid_cap_mplane = hivenc_s_fmt,
 	.vidioc_s_fmt_vid_out_mplane = hivenc_s_fmt,
+	.vidioc_g_parm = hivenc_g_parm,
+	.vidioc_s_parm = hivenc_s_parm,
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
@@ -1382,8 +1496,8 @@ static const struct v4l2_ioctl_ops hivenc_ioctl_ops = {
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
-	.vidioc_encoder_cmd = v4l2_m2m_ioctl_encoder_cmd,
-	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_encoder_cmd = hivenc_encoder_cmd,
+	.vidioc_subscribe_event = hivenc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
@@ -1398,6 +1512,9 @@ static int hivenc_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
 		ctx->bitrate = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
+		ctx->rc_mode = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
@@ -1406,6 +1523,10 @@ static int hivenc_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
 		ctx->qp = ctrl->val;
+		ctx->rc_qp = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
+		ctx->p_qp = ctrl->val;
 		break;
 	default:
 		break;
@@ -1421,11 +1542,15 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls.handler;
 
-	v4l2_ctrl_handler_init(hdl, 8);
+	v4l2_ctrl_handler_init(hdl, 12);
 
 	ctx->ctrls.bitrate = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
 					       V4L2_CID_MPEG_VIDEO_BITRATE,
 					       100000, 100000000, 10000, 4000000);
+	ctx->ctrls.bitrate_mode = v4l2_ctrl_new_std_menu(hdl, &hivenc_ctrl_ops,
+							 V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+							 V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+							 0, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
 	ctx->ctrls.gop_size = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
 						V4L2_CID_MPEG_VIDEO_GOP_SIZE,
 						1, 300, 1, 30);
@@ -1434,7 +1559,10 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 						       0, 0, 0, 0);
 	ctx->ctrls.qp = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
 					  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
-					  1, 51, 1, 26);
+					  10, 51, 1, 26);
+	ctx->ctrls.p_qp = v4l2_ctrl_new_std(hdl, &hivenc_ctrl_ops,
+					    V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
+					    10, 51, 1, 28);
 	ctx->ctrls.h264_profile = v4l2_ctrl_new_std_menu(hdl, &hivenc_ctrl_ops,
 							 V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 							 V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
@@ -1454,8 +1582,13 @@ static int hivenc_ctrls_init(struct hivenc_ctx *ctx)
 	v4l2_ctrl_handler_setup(hdl);
 
 	ctx->bitrate = 4000000;
+	ctx->rc_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
 	ctx->gop_size = 30;
 	ctx->qp = 26;
+	ctx->p_qp = 28;
+	ctx->rc_qp = 26;
+	ctx->fps_num = 1;
+	ctx->fps_den = 30;
 	ctx->force_key_frame = false;
 	return 0;
 }

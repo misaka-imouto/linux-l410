@@ -99,6 +99,7 @@ struct hivenc_q_data {
 struct hivenc_ctrls {
 	struct v4l2_ctrl_handler handler;
 	struct v4l2_ctrl *bitrate;
+	struct v4l2_ctrl *bitrate_mode;
 	struct v4l2_ctrl *gop_size;
 	struct v4l2_ctrl *h264_profile;
 	struct v4l2_ctrl *h264_level;
@@ -106,6 +107,7 @@ struct hivenc_ctrls {
 	struct v4l2_ctrl *hevc_level;
 	struct v4l2_ctrl *force_key_frame;
 	struct v4l2_ctrl *qp;
+	struct v4l2_ctrl *p_qp;
 };
 
 /* Encoding context per open instance */
@@ -129,7 +131,12 @@ struct hivenc_ctx {
 	bool power_cycled;
 	u32 gop_size;
 	u32 bitrate;
+	u32 rc_mode;
 	u32 qp;
+	u32 p_qp;
+	u32 rc_qp;
+	u32 fps_num;
+	u32 fps_den;
 	bool force_key_frame;
 
 	enum hivenc_protocol proto;

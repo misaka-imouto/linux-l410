@@ -138,8 +138,10 @@ static size_t hivenc_hevc_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	u32 height = ctx->out_q.height;
 	u32 ctu_size = 64;
 	u32 min_cb_size = 8;
-	u32 crop_right = ((width + ctu_size - 1) / ctu_size * ctu_size) - width;
-	u32 crop_bottom = ((height + ctu_size - 1) / ctu_size * ctu_size) - height;
+	u32 aligned_w = ALIGN(width, min_cb_size);
+	u32 aligned_h = ALIGN(height, min_cb_size);
+	u32 crop_right = aligned_w - width;
+	u32 crop_bottom = aligned_h - height;
 
 	bs_init(&bs, buf, max_len);
 
@@ -165,10 +167,10 @@ static size_t hivenc_hevc_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 	bs_put_bits(&bs, 0, 12);
 	bs_put_bits(&bs, 120, 8);/* general_level_idc = 120 */
 
-	bs_put_ue(&bs, 0);       /* sps_seq_parameter_set_id = 0 */
-	bs_put_ue(&bs, 1);       /* chroma_format_idc: 1 = 4:2:0 */
-	bs_put_ue(&bs, width);   /* pic_width_in_luma_samples */
-	bs_put_ue(&bs, height);  /* pic_height_in_luma_samples */
+	bs_put_ue(&bs, 0);          /* sps_seq_parameter_set_id = 0 */
+	bs_put_ue(&bs, 1);          /* chroma_format_idc: 1 = 4:2:0 */
+	bs_put_ue(&bs, aligned_w);  /* pic_width_in_luma_samples */
+	bs_put_ue(&bs, aligned_h);  /* pic_height_in_luma_samples */
 
 	if (crop_right || crop_bottom) {
 		bs_put_bit(&bs, 1); /* conformance_window_flag = 1 */
@@ -279,61 +281,65 @@ int hivenc_hevc_write_headers(struct hivenc_ctx *ctx, u8 *buf, size_t max_len)
 void hivenc_hevc_setup_frame(struct hivenc_ctx *ctx, bool is_idr)
 {
 	struct hivenc_dev *venc = ctx->dev;
-	struct bitstream bs;
-	u8 slc_hdr_buf[32];
-	u32 nal_hdr;
+	struct bitstream bs1, bs2;
+	u8 part1_buf[4], part2_buf[32];
+	u32 nal_hdr, part1_val, part1_bits, part2_bits;
 	int i;
 
 	/*
-	 * HEVC NAL Header (16 bits):
+	 * HEVC NAL Header (16 bits in CABAC_GLB_CFG[31:16]):
 	 * IDR_W_RADL (type 19) -> 0x2601
 	 * TRAIL_R (type 1)     -> 0x0201
+	 * cabac_max_num_mergecand = 5 in bits [10:8]
 	 */
 	nal_hdr = is_idr ? 0x2601 : 0x0201;
-	vedu_write(venc, VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | 0x0300);
+	vedu_write(venc, VEDU_REG_VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | (5 << 8));
 
-	/* Build HEVC slice header */
-	bs_init(&bs, slc_hdr_buf, sizeof(slc_hdr_buf));
-	bs_put_bit(&bs, 1);      /* first_slice_segment_in_pic_flag = 1 */
+	/*
+	 * PART1: (no_output_of_prior_pics if IDR) + slice_pic_parameter_set_id.
+	 * VEDU hardware emits first_slice_segment_in_pic_flag=1 automatically.
+	 * Left-aligned in bits [15:0].
+	 */
+	bs_init(&bs1, part1_buf, sizeof(part1_buf));
 	if (is_idr)
-		bs_put_bit(&bs, 0); /* no_output_of_prior_pics_flag = 0 */
-	bs_put_ue(&bs, 0);       /* slice_pic_parameter_set_id = 0 */
-	bs_put_ue(&bs, is_idr ? 2 : 1); /* slice_type: 2=I, 1=P */
+		bs_put_bit(&bs1, 0); /* no_output_of_prior_pics_flag = 0 */
+	bs_put_ue(&bs1, 0); /* slice_pic_parameter_set_id = 0 */
+	part1_bits = bs1.bit_pos;
+	part1_val = ((u32)part1_buf[0] << 8) | part1_buf[1];
 
-	bs_put_bits(&bs, ctx->frame_count & 0xff, 8); /* slice_pic_order_cnt_lsb */
-
+	/*
+	 * PART2: slice_type, poc_lsb, short_term_ref_pic_set, SAO, qp_delta.
+	 */
+	bs_init(&bs2, part2_buf, sizeof(part2_buf));
+	bs_put_ue(&bs2, is_idr ? 2 : 1); /* slice_type: 2=I, 1=P */
 	if (!is_idr) {
-		bs_put_bit(&bs, 0); /* short_term_ref_pic_set_sps_flag = 0 */
-		/* short-term ref pic set */
-		bs_put_ue(&bs, 0);  /* num_negative_pics = 0 */
-		bs_put_ue(&bs, 1);  /* num_positive_pics = 1 */
-		bs_put_ue(&bs, 0);  /* delta_poc_s0_minus1[0] = 0 */
-		bs_put_bit(&bs, 1); /* used_by_curr_pic_s0_flag[0] = 1 */
+		bs_put_bits(&bs2, ctx->gop_frame_num & 0xff, 8); /* poc_lsb */
+		bs_put_bit(&bs2, 0); /* short_term_ref_pic_set_sps_flag = 0 */
+		bs_put_ue(&bs2, 1);  /* num_negative_pics = 1 */
+		bs_put_ue(&bs2, 0);  /* num_positive_pics = 0 */
+		bs_put_ue(&bs2, 0);  /* delta_poc_s0_minus1[0] = 0 (delta = -1) */
+		bs_put_bit(&bs2, 1); /* used_by_curr_pic_s0_flag[0] = 1 */
 	}
+	bs_put_bit(&bs2, 1); /* slice_sao_luma_flag = 1 */
+	bs_put_bit(&bs2, 1); /* slice_sao_chroma_flag = 1 */
+	if (!is_idr) {
+		bs_put_bit(&bs2, 0); /* num_ref_idx_active_override_flag = 0 */
+		bs_put_ue(&bs2, 0);  /* five_minus_max_num_merge_cand = 0 (5 cand) */
+	}
+	bs_put_se(&bs2, (int)ctx->rc_qp - 26); /* slice_qp_delta */
+	part2_bits = bs2.bit_pos;
 
-	/* SAO enabled flags */
-	bs_put_bit(&bs, 1);      /* slice_sao_luma_flag = 1 */
-	bs_put_bit(&bs, 1);      /* slice_sao_chroma_flag = 1 */
+	vedu_write(venc, VEDU_REG_VEDU_CABAC_SLCHDR_SIZE,
+		   (part1_bits & 0x1f) | ((part2_bits & 0xffff) << 16));
+	vedu_write(venc, VEDU_REG_VEDU_CABAC_SLCHDR_PART1, part1_val & 0xffff);
 
-	if (!is_idr)
-		bs_put_bit(&bs, 0); /* num_ref_idx_active_override_flag = 0 */
-
-	bs_put_se(&bs, 0);       /* slice_qp_delta = 0 */
-	bs_put_byte_align(&bs);
-
-	/* Set slice header length */
-	vedu_write(venc, VEDU_CABAC_SLCHDR_SIZE, bs.bit_pos & 0x1ff);
-
-	/* Pack into CABAC_SLCHDR_PART2 segments */
+	/* Pack PART2 into CABAC_SLCHDR_PART2_SEG1..SEG8 (0x444..0x460) */
 	for (i = 0; i < 8; i++) {
 		size_t offset = i * 4;
-		u32 word = 0;
-
-		if (offset < sizeof(slc_hdr_buf))
-			word = (slc_hdr_buf[offset] << 24) |
-			       (slc_hdr_buf[offset + 1] << 16) |
-			       (slc_hdr_buf[offset + 2] << 8) |
-			       slc_hdr_buf[offset + 3];
-		vedu_write(venc, VEDU_CABAC_SLCHDR_PART2(i), word);
+		u32 word = ((u32)part2_buf[offset] << 24) |
+			   ((u32)part2_buf[offset + 1] << 16) |
+			   ((u32)part2_buf[offset + 2] << 8) |
+			   (u32)part2_buf[offset + 3];
+		vedu_write(venc, VEDU_REG_VEDU_CABAC_SLCHDR_PART2_SEG1 + i * 4, word);
 	}
 }
