@@ -124,9 +124,9 @@ static size_t hivenc_h264_build_sps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 		bs_put_bit(&bs, 0);/* seq_scaling_matrix_present_flag */
 	}
 
-	bs_put_ue(&bs, 0); /* log2_max_frame_num_minus4 = 0 (max 16 frames) */
+	bs_put_ue(&bs, 4); /* log2_max_frame_num_minus4 = 4 (8-bit frame_num, max 256) */
 	bs_put_ue(&bs, 0); /* pic_order_cnt_type = 0 */
-	bs_put_ue(&bs, 0); /* log2_max_pic_order_cnt_lsb_minus4 = 0 (max 16) */
+	bs_put_ue(&bs, 4); /* log2_max_pic_order_cnt_lsb_minus4 = 4 (8-bit poc_lsb) */
 
 	bs_put_ue(&bs, 1); /* max_num_ref_frames = 1 */
 	bs_put_bit(&bs, 0);/* gaps_in_frame_num_value_allowed_flag = 0 */
@@ -166,7 +166,7 @@ static size_t hivenc_h264_build_pps(struct hivenc_ctx *ctx, u8 *buf, size_t max_
 
 	bs_put_ue(&bs, 0); /* pic_parameter_set_id = 0 */
 	bs_put_ue(&bs, 0); /* seq_parameter_set_id = 0 */
-	bs_put_bit(&bs, 1);/* entropy_coding_mode_flag: 1 = CABAC */
+	bs_put_bit(&bs, 0);/* entropy_coding_mode_flag: 0 = CAVLC (VEDU vcpi_entropy_mode=1) */
 	bs_put_bit(&bs, 0);/* bottom_field_pic_order_in_frame_present_flag = 0 */
 	bs_put_ue(&bs, 0); /* num_slice_groups_minus1 = 0 */
 	bs_put_ue(&bs, 0); /* num_ref_idx_l0_default_active_minus1 = 0 */
@@ -201,56 +201,56 @@ void hivenc_h264_setup_frame(struct hivenc_ctx *ctx, bool is_idr)
 	struct hivenc_dev *venc = ctx->dev;
 	struct bitstream bs;
 	u8 slc_hdr_buf[16];
-	u32 slc_word0, slc_word1;
+	u32 slc_word0;
 	u32 nal_hdr;
+	u32 para_bits;
 
 	/* Setup NAL header: IDR=0x65, Non-IDR P=0x41 */
 	nal_hdr = is_idr ? 0x65 : 0x41;
-	vedu_write(venc, VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | 0x0300);
+	vedu_write(venc, VEDU_REG_VEDU_CABAC_GLB_CFG, (nal_hdr << 16) | 0x0300);
 
-	/* Build slice header bitstream */
+	/*
+	 * Build H.264 slice header bitstream AFTER first_mb_in_slice (which
+	 * VEDU hardware emits automatically) and BEFORE dec_ref_pic_marking /
+	 * slice_qp_delta / deblocking (which VEDU emits from MARKINGSTRM and
+	 * its own QPCFG/DBLKCFG registers).  VEDU reads VLC_SLCHDRSTRM0
+	 * right-aligned from bit vlc_parabit down to bit 0.
+	 */
 	bs_init(&bs, slc_hdr_buf, sizeof(slc_hdr_buf));
-	bs_put_ue(&bs, 0); /* first_mb_in_slice = 0 */
-	bs_put_ue(&bs, is_idr ? 7 : 5); /* slice_type: 7=I_ALL (or 2=I), 5=P_ALL (or 0=P) */
+	bs_put_ue(&bs, is_idr ? 7 : 5); /* slice_type: 7=I_ALL, 5=P_ALL */
 	bs_put_ue(&bs, 0); /* pic_parameter_set_id = 0 */
-	bs_put_bits(&bs, ctx->frame_count & 0xf, 4); /* frame_num (4 bits) */
+	bs_put_bits(&bs, (is_idr ? 0 : ctx->gop_frame_num) & 0xff, 8); /* frame_num */
 
-	if (is_idr) {
+	if (is_idr)
 		bs_put_ue(&bs, 0); /* idr_pic_id = 0 */
-	}
 
-	bs_put_bits(&bs, (ctx->frame_count * 2) & 0xf, 4); /* pic_order_cnt_lsb (4 bits) */
+	bs_put_bits(&bs, ((is_idr ? 0 : ctx->gop_frame_num) * 2) & 0xff, 8); /* poc_lsb */
 
-	if (!is_idr) {
+	if (!is_idr)
 		bs_put_bit(&bs, 0); /* num_ref_idx_active_override_flag = 0 */
-		bs_put_bit(&bs, 0); /* ref_pic_list_modification_flag_l0 = 0 */
-	}
 
-	/* dec_ref_pic_marking */
-	if (is_idr) {
-		bs_put_bit(&bs, 0); /* no_output_of_prior_pics_flag = 0 */
-		bs_put_bit(&bs, 0); /* long_term_reference_flag = 0 */
-	} else {
-		bs_put_bit(&bs, 0); /* adaptive_ref_pic_marking_mode_flag = 0 */
-	}
+	para_bits = bs.bit_pos;
+	slc_word0 = ((u32)slc_hdr_buf[0] << 24) | ((u32)slc_hdr_buf[1] << 16) |
+		    ((u32)slc_hdr_buf[2] << 8) | (u32)slc_hdr_buf[3];
+	if (para_bits < 32)
+		slc_word0 >>= (32 - para_bits);
 
-	bs_put_se(&bs, 0); /* slice_qp_delta = 0 */
-	/* deblocking filter */
-	bs_put_ue(&bs, 0); /* disable_deblocking_filter_idc = 0 */
-	bs_put_se(&bs, 0); /* slice_alpha_c0_offset_div2 = 0 */
-	bs_put_se(&bs, 0); /* slice_beta_offset_div2 = 0 */
+	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRSTRM0, slc_word0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRSTRM1, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRSTRM2, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRSTRM3, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_REORDERSTRM0, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_REORDERSTRM1, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_MARKINGSTRM0, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLC_MARKINGSTRM1, 0);
 
-	/* Pack header stream words into hardware registers */
-	slc_word0 = (slc_hdr_buf[0] << 24) | (slc_hdr_buf[1] << 16) |
-		    (slc_hdr_buf[2] << 8) | slc_hdr_buf[3];
-	slc_word1 = (slc_hdr_buf[4] << 24) | (slc_hdr_buf[5] << 16) |
-		    (slc_hdr_buf[6] << 8) | slc_hdr_buf[7];
-
-	vedu_write(venc, VEDU_VLC_SLCHDRSTRM(0), slc_word0);
-	vedu_write(venc, VEDU_VLC_SLCHDRSTRM(1), slc_word1);
-	vedu_write(venc, VEDU_VLC_SLCHDRSTRM(2), 0);
-	vedu_write(venc, VEDU_VLC_SLCHDRSTRM(3), 0);
-
-	/* Set slice header bit length (vlc_parabit) */
-	vedu_write(venc, VEDU_VLC_SLCHDRPARA, (bs.bit_pos & 0x7f) << 16);
+	/*
+	 * vlc_parabit = para_bits - 1;
+	 * reorder: 0x3f (skipped for IDR), 0 (1 bit: ref_pic_list_mod_flag_l0=0) for P;
+	 * marking: 1 (2 bits: no_output=0, ltr=0) for IDR, 0 (1 bit: adaptive=0) for P.
+	 */
+	vedu_write(venc, VEDU_REG_VEDU_VLC_SLCHDRPARA,
+		   (((para_bits - 1) & 0x7f) << 16) |
+		   ((is_idr ? 0x3f : 0) << 8) |
+		   (is_idr ? 1 : 0));
 }

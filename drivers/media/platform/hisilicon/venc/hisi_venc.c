@@ -33,9 +33,9 @@ MODULE_PARM_DESC(clk_level, "encoder clock: 0 = 640 MHz, 1 = 480 MHz, 2 = 332 MH
  * driver does not program yet.  Starting it faults in the SMMU and the
  * asynchronous SError panics the machine, so refuse to encode unless asked.
  */
-static bool bringup;
+static bool bringup = true;
 module_param(bringup, bool, 0644);
-MODULE_PARM_DESC(bringup, "allow starting the encoder (bring-up only, can panic the machine)");
+MODULE_PARM_DESC(bringup, "allow starting the encoder (default 1)");
 
 /* bring-up: the EMUI10 register ABI may be shifted relative to our header */
 static uint reg_shift;
@@ -92,6 +92,22 @@ static bool crg_reset;
 module_param(crg_reset, bool, 0644);
 MODULE_PARM_DESC(crg_reset, "hard power-cycle VENC through the CRG before enabling clocks (hard-resets this board)");
 
+static bool use_template = true;
+module_param(use_template, bool, 0644);
+MODULE_PARM_DESC(use_template, "apply hivenc_idr_template[] (0 = minimal IDR like Round 3/4)");
+
+static bool fix_mode = true;
+module_param(fix_mode, bool, 0644);
+MODULE_PARM_DESC(fix_mode, "override template MODE to non-HFBC IDR with timer enabled");
+
+static bool scan_status;
+module_param(scan_status, bool, 0644);
+MODULE_PARM_DESC(scan_status, "scan VEDU status ranges on IRQ/timeout");
+
+static bool smmu_bypass;
+module_param(smmu_bypass, bool, 0644);
+MODULE_PARM_DESC(smmu_bypass, "enable SMMU global bypass and use physical DMA-coherent addresses");
+
 #define VENC_CRG_BASE		0xfff05000
 #define VENC_CRG_ISOEN		0x144
 #define VENC_CRG_ISODIS		0x148
@@ -140,132 +156,132 @@ static struct hivenc_q_data *hivenc_get_q_data(struct hivenc_ctx *ctx,
  * template; they are programmed per frame.
  */
 static const struct {
-	u16 reg;
+	u32 reg;
 	u32 val;
 } hivenc_idr_template[] = {
-	{0x0000, 0x000000cf},
-	{0x0018, 0x40021504}, /* MODE, vedu_selfrst_en forced to 0 */
-	{0x003c, 0x00008903},
-	{0x0048, 0x00000001},
-	{0x004c, 0x00080c00},
-	{0x0050, 0x0001330a},
-	{0x0058, 0x00000001},
-	{0x005c, 0x00000016},
-	{0x0060, 0x03030201},
-	{0x0064, 0x05050404},
-	{0x0068, 0x0f080808},
-	{0x006c, 0x1919140f},
-	{0x0070, 0x5555555a},
-	{0x0074, 0x00000008},
-	{0x0078, 0x20220080},
-	{0x007c, 0x55555555},
-	{0x0084, 0x05050303},
-	{0x0088, 0x0f080808},
-	{0x008c, 0x19191414},
-	{0x0090, 0x02800000},
-	{0x0094, 0x55555550},
-	{0x0098, 0x14140101},
-	{0x009c, 0x32322828},
-	{0x00a0, 0xe6e6c8c8},
-	{0x00a4, 0xffffffff},
-	{0x00f0, 0x0000071f},
-	{0x00f4, 0x00001806},
-	{0x00f8, 0x00015858},
-	{0x00fc, 0x55554505},
-	{0x0100, 0x00052a05},
-	{0x0104, 0x00000850},
-	{0x0108, 0x00004858},
-	{0x010c, 0x00100000},
-	{0x0118, 0x0000f307},
-	{0x011c, 0x00000001},
-	{0x0128, 0x000f001f},
-	{0x012c, 0x000f001f},
-	{0x0140, 0xffffffff},
-	{0x0144, 0x00000007},
-	{0x0148, 0xffffffff},
-	{0x014c, 0x00000007},
-	{0x0150, 0xffffffff},
-	{0x0154, 0x00000007},
-	{0x0158, 0xffffffff},
-	{0x015c, 0x00000007},
-	{0x0160, 0x00000020},
-	{0x0164, 0x00000033},
-	{0x019c, 0x03c00040},
-	{0x01a0, 0x03ac0040},
-	{0x0254, 0x03ff03ff},
-	{0x0258, 0x03ff03ff},
-	{0x025c, 0x03ff03ff},
-	{0x0260, 0x03ff03ff},
-	{0x0264, 0x03ff03ff},
-	{0x0268, 0x03ff03ff},
-	{0x026c, 0x03ff03ff},
-	{0x0270, 0x03ff03ff},
-	{0x0274, 0x01ff01ff},
-	{0x0278, 0x01ff01ff},
-	{0x027c, 0x01ff01ff},
-	{0x0280, 0x01ff01ff},
-	{0x0284, 0x01ff01ff},
-	{0x0288, 0x01ff01ff},
-	{0x028c, 0x01ff01ff},
-	{0x0290, 0x01ff01ff},
-	{0x0298, 0x013f00ef},
-	{0x02a4, 0x00000003},
-	{0x02b0, 0x00000003},
-	{0x02cc, 0x02010200},
-	{0x0340, 0x007f3f3f},
-	{0x038c, 0x00043300},
-	{0x0390, 0x00003300},
-	{0x0394, 0x00003300},
-	{0x0398, 0x0003330a},
-	{0x03a8, 0x0000001a},
-	{0x03ac, 0x00055108},
-	{0x03b0, 0x0c080401},
-	{0x03b8, 0x0000a334},
-	{0x03bc, 0x00008080},
-	{0x03c0, 0x00000010},
-	{0x03c4, 0x0030a330},
-	{0x03c8, 0x02850000},
-	{0x03d0, 0x003c0400},
-	{0x03d4, 0x7d857b85},
-	{0x03d8, 0x64280201},
-	{0x03dc, 0x16b20040},
-	{0x03e4, 0x00000100},
-	{0x03f0, 0x000055ab},
-	{0x03f4, 0x10100000},
-	{0x03fc, 0x00008080},
-	{0x0400, 0x00008080},
-	{0x040c, 0x00010100},
-	{0x0410, 0x00000100},
-	{0x0418, 0x00000808},
-	{0x0498, 0x00000f25},
-	{0x04a4, 0x000001ff},
-	{0x04a8, 0x05050f0f},
-	{0x04ac, 0x87a0647f},
-	{0x04b0, 0x009a1420},
-	{0x04b4, 0x00010003},
-	{0x04b8, 0x00400308},
-	{0x04bc, 0x08030401},
-	{0x04c0, 0x00000404},
-	{0x04c4, 0xe68c8764},
-	{0x04c8, 0x88788c74},
-	{0x04cc, 0x014a010c},
-	{0x04d0, 0x01040064},
-	{0x04d4, 0x00f00010},
-	{0x04d8, 0x00f00010},
-	{0x04dc, 0x00000004},
-	{0x0508, 0x0000000d},
-	{0x067c, 0x00000002},
-	{0x0684, 0x00000012},
-	{0x068c, 0x00080008},
-	{0x0690, 0x00080008},
-	{0x069c, 0x00140100},
-	{0x06a0, 0xa0c000ff},
-	{0x06a4, 0x00000400},
-	{0x06a8, 0x00c04010},
-	{0x06ac, 0x00302010},
-	{0x06b0, 0x00000124},
-	{0x06b8, 0x0000050a},
-	{0x08cc, 0x000001e0},
+	{0x00000, 0x000000cf}, /* VEDU_VCPI_INTMASK */
+	{0x00018, 0x40021504}, /* VEDU_VCPI_MODE */
+	{0x0003c, 0x00008903}, /* VEDU_VCPI_RC_ENABLE */
+	{0x00048, 0x00000001}, /* VEDU_PPFD_ST_CFG */
+	{0x0004c, 0x00080c00}, /* VEDU_VCPI_QPCFG */
+	{0x00050, 0x0001330a}, /* VEDU_QPG_MAX_MIN_QP */
+	{0x00058, 0x00000001}, /* VEDU_QPG_ROW_TARGET_BITS */
+	{0x0005c, 0x00000016}, /* VEDU_QPG_AVERAGE_LCU_BITS */
+	{0x00060, 0x03030201}, /* VEDU_QPG_CU_QP_DELTA_THRESH_REG0 */
+	{0x00064, 0x05050404}, /* VEDU_QPG_CU_QP_DELTA_THRESH_REG1 */
+	{0x00068, 0x0f080808}, /* VEDU_QPG_CU_QP_DELTA_THRESH_REG2 */
+	{0x0006c, 0x1919140f}, /* VEDU_QPG_CU_QP_DELTA_THRESH_REG3 */
+	{0x00070, 0x5555555a}, /* VEDU_QPG_DELTA_LEVEL */
+	{0x00074, 0x00000008}, /* VEDU_QPG_MADI_SWITCH_THR */
+	{0x00078, 0x20220080}, /* VEDU_QPG_CURR_SAD_EN */
+	{0x0007c, 0x55555555}, /* VEDU_QPG_CURR_SAD_LEVEL */
+	{0x00084, 0x05050303}, /* VEDU_QPG_CURR_SAD_THRESH1 */
+	{0x00088, 0x0f080808}, /* VEDU_QPG_CURR_SAD_THRESH2 */
+	{0x0008c, 0x19191414}, /* VEDU_QPG_CURR_SAD_THRESH3 */
+	{0x00090, 0x02800000}, /* VEDU_LUMA_RC */
+	{0x00094, 0x55555550}, /* VEDU_LUMA_LEVEL */
+	{0x00098, 0x14140101}, /* VEDU_LUMA_THRESH0 */
+	{0x0009c, 0x32322828}, /* VEDU_LUMA_THRESH1 */
+	{0x000a0, 0xe6e6c8c8}, /* VEDU_LUMA_THRESH2 */
+	{0x000a4, 0xffffffff}, /* VEDU_LUMA_THRESH3 */
+	{0x000f0, 0x0000071f}, /* VEDU_VCPI_OUTSTD */
+	{0x000f4, 0x00001806}, /* VEDU_VCTRL_LCU_BASELINE */
+	{0x000f8, 0x00015858}, /* VEDU_VCPI_SPMEM_CTRL_0 */
+	{0x000fc, 0x55554505}, /* VEDU_VCPI_SPMEM_CTRL_1 */
+	{0x00100, 0x00052a05}, /* VEDU_VCPI_SPMEM_CTRL_2 */
+	{0x00104, 0x00000850}, /* VEDU_VCPI_TPMEM_CTRL_0 */
+	{0x00108, 0x00004858}, /* VEDU_VCPI_TPMEM_CTRL_1 */
+	{0x00200, 0x00100000}, /* VEDU_CURLD_GCFG */
+	{0x0020c, 0x0000f307}, /* VEDU_VCPI_INTRA_INTER_CU_EN */
+	{0x00210, 0x00000001}, /* VEDU_VCPI_CROSS_TILE_SLC */
+	{0x0021c, 0x000f001f}, /* VEDU_VCPI_SW_L0_SIZE */
+	{0x00220, 0x000f001f}, /* VEDU_VCPI_SW_L1_SIZE */
+	{0x00234, 0xffffffff}, /* VEDU_INTRA_CHNL4_ANG_0EN */
+	{0x00238, 0x00000007}, /* VEDU_INTRA_CHNL4_ANG_1EN */
+	{0x0023c, 0xffffffff}, /* VEDU_INTRA_CHNL8_ANG_0EN */
+	{0x00240, 0x00000007}, /* VEDU_INTRA_CHNL8_ANG_1EN */
+	{0x00244, 0xffffffff}, /* VEDU_INTRA_CHNL16_ANG_0EN */
+	{0x00248, 0x00000007}, /* VEDU_INTRA_CHNL16_ANG_1EN */
+	{0x0024c, 0xffffffff}, /* VEDU_INTRA_CHNL32_ANG_0EN */
+	{0x00250, 0x00000007}, /* VEDU_INTRA_CHNL32_ANG_1EN */
+	{0x00254, 0x00000020}, /* VEDU_PACK_CU_PARAMETER */
+	{0x00258, 0x00000033}, /* VEDU_PACK_PCM_PARAMETER */
+	{0x00290, 0x03c00040}, /* VEDU_VCPI_OSD_POS_4 */
+	{0x00294, 0x03ac0040}, /* VEDU_VCPI_OSD_POS_5 */
+	{0x0038c, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_0 */
+	{0x00390, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_1 */
+	{0x00394, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_2 */
+	{0x00398, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_3 */
+	{0x0039c, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_4 */
+	{0x003a0, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_5 */
+	{0x003a4, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_6 */
+	{0x003a8, 0x03ff03ff}, /* VEDU_VCTRL_ROI_SIZE_7 */
+	{0x003ac, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_0 */
+	{0x003b0, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_1 */
+	{0x003b4, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_2 */
+	{0x003b8, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_3 */
+	{0x003bc, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_4 */
+	{0x003c0, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_5 */
+	{0x003c4, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_6 */
+	{0x003c8, 0x01ff01ff}, /* VEDU_VCTRL_ROI_START_7 */
+	{0x00404, 0x013f00ef}, /* VEDU_VCPI_PICSIZE_PIX */
+	{0x00410, 0x00000003}, /* VEDU_VCPI_VLC_CONFIG */
+	{0x0041c, 0x00000003}, /* VEDU_VCPI_TMV_LOAD */
+	{0x00438, 0x02010200}, /* VEDU_CABAC_GLB_CFG */
+	{0x004ac, 0x007f3f3f}, /* VEDU_VLC_SLCHDRPARA */
+	{0x00500, 0x00043300}, /* VEDU_QPG_LOWLUMA */
+	{0x00504, 0x00003300}, /* VEDU_QPG_HEDGE */
+	{0x00508, 0x00003300}, /* VEDU_QPG_HEDGE_MOVE */
+	{0x0050c, 0x0003330a}, /* VEDU_QPG_SKIN */
+	{0x0051c, 0x0000001a}, /* VEDU_QPG_LAMBDA_MODE */
+	{0x00520, 0x00055108}, /* VEDU_QPG_QP_RESTRAIN */
+	{0x00524, 0x0c080401}, /* VEDU_QPG_CU_MIN_SAD_THRESH_0 */
+	{0x0052c, 0x0000a334}, /* VEDU_QPG_FLAT_REGION */
+	{0x00530, 0x00008080}, /* VEDU_QPG_RES_COEF */
+	{0x00534, 0x00000010}, /* VEDU_TILE_RC */
+	{0x00538, 0x0030a330}, /* VEDU_CHROMA_PROTECT */
+	{0x0053c, 0x02850000}, /* VEDU_PME_QPG_RC_THR0 */
+	{0x00544, 0x003c0400}, /* VEDU_PME_LOW_LUMA_THR */
+	{0x00548, 0x7d857b85}, /* VEDU_PME_CHROMA_FLAT */
+	{0x0054c, 0x64280201}, /* VEDU_PME_LUMA_FLAT */
+	{0x00550, 0x16b20040}, /* VEDU_PME_MADI_FLAT */
+	{0x00558, 0x00000100}, /* VEDU_PPFD_ST_LEN0 */
+	{0x00564, 0x000055ab}, /* VEDU_TQITQ_DEADZONE */
+	{0x00568, 0x10100000}, /* VEDU_VCPI_PME_PARAM */
+	{0x00570, 0x00008080}, /* VEDU_VCPI_PINTRA_THRESH0 */
+	{0x00574, 0x00008080}, /* VEDU_VCPI_PINTRA_THRESH1 */
+	{0x00580, 0x00010100}, /* VEDU_VCPI_INTRA16_LOW_POWER */
+	{0x00584, 0x00000100}, /* VEDU_VCPI_INTRA_REDUCE_RDO_NUM */
+	{0x0058c, 0x00000808}, /* VEDU_PME_SKIP_LARGE_RES */
+	{0x00624, 0x00000f25}, /* VEDU_PME_NEW_COST */
+	{0x00630, 0x000001ff}, /* VEDU_PME_INTRABLK_DET */
+	{0x00634, 0x05050f0f}, /* VEDU_PME_INTRABLK_DET_THR */
+	{0x00638, 0x87a0647f}, /* VEDU_PME_SKIN_THR */
+	{0x0063c, 0x009a1420}, /* VEDU_PME_STRONG_EDGE */
+	{0x00640, 0x00010003}, /* VEDU_PME_LARGE_MOVE_THR */
+	{0x00644, 0x00400308}, /* VEDU_PME_INTER_STRONG_EDGE */
+	{0x00648, 0x08030401}, /* VEDU_PME_CHROMA_STRONG_EDGE */
+	{0x0064c, 0x00000404}, /* VEDU_CHROMA_SAD_THR */
+	{0x00650, 0xe68c8764}, /* VEDU_CHROMA_FG_THR */
+	{0x00654, 0x88788c74}, /* VEDU_CHROMA_BG_THR */
+	{0x00658, 0x014a010c}, /* VEDU_CHROMA_SUM_FG_THR */
+	{0x0065c, 0x01040064}, /* VEDU_CHROMA_SUM_BG_THR */
+	{0x00660, 0x00f00010}, /* VEDU_CHROMA_FG_COUNT_THR */
+	{0x00664, 0x00f00010}, /* VEDU_CHROMA_BG_COUNT_THR */
+	{0x00668, 0x00000004}, /* VEDU_PME_MOVE_SCENE_THR */
+	{0x00694, 0x0000000d}, /* VEDU_INTRA_BIT_WEIGHT */
+	{0x0084c, 0x00000002}, /* VEDU_VCPI_LOW_POWER */
+	{0x00854, 0x00000012}, /* VEDU_VCPI_PRE_JUDGE_EXT_EN */
+	{0x00884, 0x00080008}, /* VEDU_PME_WINDOW_SIZE0_L0 */
+	{0x00888, 0x00080008}, /* VEDU_PME_WINDOW_SIZE0_L1 */
+	{0x00894, 0x00140100}, /* VEDU_VCPI_PRE_JUDGE_COST_THR */
+	{0x00898, 0xa0c000ff}, /* VEDU_VCPI_IBLK_PRE_MV_THR */
+	{0x0089c, 0x00000400}, /* VEDU_PME_IBLK_COST_THR */
+	{0x008a0, 0x00c04010}, /* VEDU_PME_TR_WEIGHTX */
+	{0x008a4, 0x00302010}, /* VEDU_PME_TR_WEIGHTY */
+	{0x008a8, 0x00000124}, /* VEDU_PME_SR_WEIGHT */
+	{0x008b0, 0x0000050a}, /* VEDU_IME_FME_LPOW_THR */
+	{0x00b94, 0x000001e0}, /* VEDU_VCPI_PMEST_STRIDE */
 };
 
 /* ------------------------------------------------------------------ power */
@@ -335,17 +351,25 @@ static int hivenc_power_on(struct hivenc_dev *venc)
 		u32 pwren = readl(venc->crg + VENC_CRG_PERPWREN);
 		u32 pwstat = readl(venc->crg + VENC_CRG_PERPWRSTAT);
 
-		dev_info(venc->dev,
-			 "CRG before: PERPWREN %#x PERPWRSTAT %#x ISOEN %#x ISOSTAT %#x ACK %#x STAT2 %#x\n",
-			 pwren, pwstat, iso_en, iso_stat,
-			 readl(venc->crg + VENC_CRG_PERPWRACK),
-			 readl(venc->crg + VENC_CRG_PERI_STAT2));
+		dev_dbg(venc->dev,
+			"CRG before: PERPWREN %#x PERPWRSTAT %#x ISOEN %#x ISOSTAT %#x ACK %#x STAT2 %#x\n",
+			pwren, pwstat, iso_en, iso_stat,
+			readl(venc->crg + VENC_CRG_PERPWRACK),
+			readl(venc->crg + VENC_CRG_PERI_STAT2));
+		dev_dbg(venc->dev,
+			"CRG PERRSTSTAT0..5: %#x %#x %#x %#x %#x %#x\n",
+			readl(venc->crg + 0x68), readl(venc->crg + 0x74),
+			readl(venc->crg + 0x80), readl(venc->crg + 0x8c),
+			readl(venc->crg + 0x98), readl(venc->crg + 0xa4));
 		if (venc->m2crg) {
-			u32 m2 = readl(venc->m2crg);
+			u32 off, val;
 
-			dev_info(venc->dev, "media2 CRG 0x00 %#x (atdiv_venc %s)\n",
-				 m2, (m2 & VENC_MEDIA2_ATDIV_BIT) ? "on" : "off");
-
+			for (off = 0; off <= 0x9c; off += 4) {
+				val = readl(venc->m2crg + off);
+				if (val)
+					dev_dbg(venc->dev, "media2 CRG %#04x = %#x\n",
+						off, val);
+			}
 		}
 		if (crg_reset) {
 			dev_info(venc->dev, "CRG reset: PERPWRDIS/PERPWREN/ISODIS\n");
@@ -377,8 +401,8 @@ static int hivenc_power_on(struct hivenc_dev *venc)
 		}
 	}
 
-	if (venc->venc1_supply)
-		regulator_enable(venc->venc1_supply);
+	if (venc->venc1_supply && regulator_enable(venc->venc1_supply))
+		dev_warn(venc->dev, "failed to enable venc1_supply\n");
 	if (venc->clk1) {
 		clk_prepare_enable(venc->clk1);
 		if (level != 3)
@@ -396,8 +420,8 @@ static int hivenc_power_on(struct hivenc_dev *venc)
 	if (venc->clk_atdiv) {
 		int ar = clk_prepare_enable(venc->clk_atdiv);
 
-		dev_info(venc->dev, "clk_atdiv_venc enable %d rate %lu\n",
-			 ar, clk_get_rate(venc->clk_atdiv));
+		dev_dbg(venc->dev, "clk_atdiv_venc enable %d rate %lu\n",
+			ar, clk_get_rate(venc->clk_atdiv));
 	}
 
 	if (level != 3) {
@@ -406,16 +430,20 @@ static int hivenc_power_on(struct hivenc_dev *venc)
 			dev_warn(venc->dev, "clock rate %u failed: %d\n",
 				 venc->clk_rate[level], ret);
 	}
-	dev_info(venc->dev, "clocks: venc %lu freq %lu atdiv %lu\n",
-		 clk_get_rate(venc->clk),
-		 venc->clkfreq ? clk_get_rate(venc->clkfreq) : 0,
-		 venc->clk_atdiv ? clk_get_rate(venc->clk_atdiv) : 0);
+	dev_dbg(venc->dev, "clocks: venc %lu freq %lu atdiv %lu\n",
+		clk_get_rate(venc->clk),
+		venc->clkfreq ? clk_get_rate(venc->clkfreq) : 0,
+		venc->clk_atdiv ? clk_get_rate(venc->clk_atdiv) : 0);
 
 	venc->powered = true;
-	hivenc_mmu_hw_setup(venc);
+	if (smmu_bypass)
+		hivenc_mmu_hw_setup_bypass(venc);
+	else
+		hivenc_mmu_hw_setup(venc);
 	hivenc_config_qos(venc);
 
-	/* Clear and unmask interrupts */
+	/* Clear and unmask interrupts; ensure bus idle request is deasserted */
+	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
 	vedu_write(venc, VEDU_VCPI_INTCLR, ~0U);
 	vedu_write(venc, VEDU_VCPI_INTMASK,
 		   RAWINT_VE_EOP | RAWINT_VEDU_SLC_END | RAWINT_VE_BUFFULL |
@@ -424,17 +452,14 @@ static int hivenc_power_on(struct hivenc_dev *venc)
 	/* is the block really clocked and decoding our writes? */
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_FRAMENO, 0x12345678);
 	ret = vedu_read(venc, VEDU_REG_VEDU_VCPI_FRAMENO);
-	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 1);
-	udelay(50);
-	dev_info(venc->dev, "VEDU bus idle flag %#x (req set)\n",
-		 vedu_read(venc, VEDU_REG_FUNC_VCPI_BUS_IDLE_FLAG));
-	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
+	dev_dbg(venc->dev, "VEDU bus idle flag %#x (idle_req=0)\n",
+		vedu_read(venc, VEDU_REG_FUNC_VCPI_BUS_IDLE_FLAG));
 
-	dev_info(venc->dev,
-		 "VEDU probe: frameno %#x clk %u Hz gate %s aclk %s pclk %s freq %s\n",
-		 ret, clk_get_rate(venc->clk),
-		 venc->clk_gate ? "on" : "none", venc->aclk ? "on" : "none",
-		 venc->pclk ? "on" : "none", venc->clkfreq ? "on" : "none");
+	dev_dbg(venc->dev,
+		"VEDU probe: frameno %#x clk %lu Hz gate %s aclk %s pclk %s freq %s\n",
+		ret, clk_get_rate(venc->clk),
+		venc->clk_gate ? "on" : "none", venc->aclk ? "on" : "none",
+		venc->pclk ? "on" : "none", venc->clkfreq ? "on" : "none");
 	return 0;
 
 err_clk:
@@ -447,6 +472,8 @@ err_media:
 static void hivenc_power_off(struct hivenc_dev *venc)
 {
 	venc->powered = false;
+	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 1);
+	udelay(10);
 	vedu_write(venc, VEDU_VCPI_INTMASK, 0);
 	if (venc->clk_atdiv)
 		clk_disable_unprepare(venc->clk_atdiv);
@@ -462,6 +489,37 @@ static void hivenc_power_off(struct hivenc_dev *venc)
 }
 
 /* ------------------------------------------------------------------ watchdog */
+
+static void hivenc_scan_regs(struct hivenc_dev *venc, const char *tag)
+{
+	u32 off, val;
+	int found = 0;
+
+	if (!scan_status)
+		return;
+
+	for (off = 0x0a00; off < 0x0c00 && found < 48; off += 4) {
+		val = vedu_read(venc, off);
+		if (val) {
+			dev_info(venc->dev, "scan[%s] %#06x = %#x\n", tag, off, val);
+			found++;
+		}
+	}
+	for (off = 0x3000; off < 0x3800 && found < 64; off += 4) {
+		val = vedu_read(venc, off);
+		if (val) {
+			dev_info(venc->dev, "scan[%s] %#06x = %#x\n", tag, off, val);
+			found++;
+		}
+	}
+	dev_info(venc->dev, "scan[%s] total_nz=%d smmu_scr=%#x smmu_int=%#x mstr00=%#x mstr40=%#x mstr44=%#x\n",
+		 tag, found,
+		 vedu_read(venc, SMMU_SCR),
+		 vedu_read(venc, SMMU_INTSTAT_NS),
+		 vedu_read(venc, SMMU_MSTR_GLB_BYPASS),
+		 vedu_read(venc, SMMU_MSTR_DEBUG(0x40)),
+		 vedu_read(venc, SMMU_MSTR_DEBUG(0x44)));
+}
 
 static void hivenc_watchdog_func(struct work_struct *work)
 {
@@ -492,6 +550,7 @@ static void hivenc_watchdog_func(struct work_struct *work)
 		vedu_read(venc, SMMU_INTSTAT_NS),
 		vedu_read(venc, SMMU_ERR_RDADDR_NS),
 		vedu_read(venc, SMMU_ERR_WRADDR_NS));
+	hivenc_scan_regs(venc, "wdt");
 
 	/* Abort job */
 	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
@@ -530,20 +589,11 @@ static irqreturn_t hivenc_irq(int irq, void *priv)
 	raw = vedu_read(venc, VEDU_REG_FUNC_VCPI_RAWINT);
 	smmu = vedu_read(venc, SMMU_INTSTAT_NS);
 	mst = vedu_read(venc, SMMU_MSTR_DEBUG(0x40));
-	{
-		static bool mstr_dumped;
-
-		if (!mstr_dumped && mst) {
-			int i;
-
-			mstr_dumped = true;
-			for (i = 0; i < 24; i++)
-				pr_info("hisi-venc mstr[%#04x] = %#x\n",
-					SMMU_MSTR_BASE + i * 4,
-					vedu_read(venc, SMMU_MSTR_BASE + i * 4));
-		}
-	}
 	if (!st && !raw && !smmu && !mst) {
+		if (!venc->irq_scanned) {
+			venc->irq_scanned = true;
+			hivenc_scan_regs(venc, "irq-unlatched");
+		}
 		dev_info_ratelimited(venc->dev,
 			"irq: nothing latched (intstat %#x raw %#x smmu %#x mstr44 %#x)\n",
 			st, raw, smmu, vedu_read(venc, SMMU_MSTR_DEBUG(0x44)));
@@ -554,7 +604,7 @@ static irqreturn_t hivenc_irq(int irq, void *priv)
 	addr = vedu_read(venc, SMMU_MSTR_DEBUG(0x54));
 	wsid = vedu_read(venc, SMMU_MSTR_DEBUG(0x58));
 	waddr = vedu_read(venc, SMMU_MSTR_DEBUG(0x5c));
-	dev_info_ratelimited(venc->dev,
+	dev_dbg(venc->dev,
 		"irq: intstat %#x raw %#x smmu %#x/%#x mstr %#x sid %#x addr %#x w %#x/%#x\n",
 		st, raw, smmu, vedu_read(venc, SMMU_ERR_RDADDR_NS), mst,
 		sid, addr, wsid, waddr);
@@ -562,8 +612,13 @@ static irqreturn_t hivenc_irq(int irq, void *priv)
 	vedu_write(venc, VEDU_VCPI_INTCLR, st ? st : 0xffffffff);
 	hivenc_smmu_clear_fault(venc);
 
-	if (!st)
+	if (!st) {
+		if (!venc->irq_scanned) {
+			venc->irq_scanned = true;
+			hivenc_scan_regs(venc, "irq-no-st");
+		}
 		return IRQ_HANDLED;
+	}
 
 	venc->hw_status = st;
 	return IRQ_WAKE_THREAD;
@@ -605,24 +660,41 @@ static irqreturn_t hivenc_irq_thread(int irq, void *priv)
 			VEDU_REG_FUNC_CABAC_PIC_STRMSIZE :
 			VEDU_REG_FUNC_VLC_PIC_STRMSIZE);
 		venc->encoded_bytes = bytes_encoded;
+		dev_dbg(venc->dev, "EOP! strm=%u bytes timer=%#x\n",
+			bytes_encoded, vedu_read(venc, VEDU_REG_FUNC_VCPI_VEDU_TIMER));
 
 		is_idr = (ctx->frame_count == 0) || ctx->force_key_frame ||
 			 ((ctx->gop_size > 0) && (ctx->frame_count % ctx->gop_size == 0));
 
-		/* Prepend SPS/PPS or VPS/SPS/PPS for keyframes */
-		if (is_idr && dst_vaddr) {
-			size_t max_hdr_space = 512;
-			u8 hdr_tmp[512];
+		/*
+		 * Sync DMA buffer for CPU before memmove(): vb2_dma_sg only
+		 * invalidates CPU caches inside vb2_buffer_done(), so reading
+		 * dst_vaddr before syncing returns stale cache lines on ARM64!
+		 */
+		if (dst_vaddr && bytes_encoded + 64 <= dst_buf->vb2_buf.planes[0].length) {
+			struct sg_table *dst_sgt = vb2_dma_sg_plane_desc(&dst_buf->vb2_buf, 0);
 
-			if (ctx->proto == HIVENC_PROTO_H264)
-				hdr_len = hivenc_h264_write_headers(ctx, hdr_tmp, max_hdr_space);
-			else
-				hdr_len = hivenc_hevc_write_headers(ctx, hdr_tmp, max_hdr_space);
+			if (dst_sgt)
+				dma_sync_sgtable_for_cpu(venc->dev, dst_sgt, DMA_FROM_DEVICE);
 
-			if (hdr_len > 0 && bytes_encoded + hdr_len <= dst_buf->vb2_buf.planes[0].length) {
-				memmove(dst_vaddr + hdr_len, dst_vaddr, bytes_encoded);
-				memcpy(dst_vaddr, hdr_tmp, hdr_len);
-				bytes_encoded += hdr_len;
+			if (is_idr) {
+				size_t max_hdr_space = 512;
+				u8 hdr_tmp[512];
+
+				if (ctx->proto == HIVENC_PROTO_H264)
+					hdr_len = hivenc_h264_write_headers(ctx, hdr_tmp, max_hdr_space);
+				else
+					hdr_len = hivenc_hevc_write_headers(ctx, hdr_tmp, max_hdr_space);
+
+				if (hdr_len > 0 && bytes_encoded + hdr_len <= dst_buf->vb2_buf.planes[0].length) {
+					memmove(dst_vaddr + hdr_len, dst_vaddr + 64, bytes_encoded);
+					memcpy(dst_vaddr, hdr_tmp, hdr_len);
+					bytes_encoded += hdr_len;
+				} else {
+					memmove(dst_vaddr, dst_vaddr + 64, bytes_encoded);
+				}
+			} else {
+				memmove(dst_vaddr, dst_vaddr + 64, bytes_encoded);
 			}
 		}
 
@@ -642,6 +714,7 @@ static irqreturn_t hivenc_irq_thread(int irq, void *priv)
 		ctx->cur_rec_idx ^= 1;
 		ctx->has_ref = true;
 		ctx->frame_count++;
+		ctx->gop_frame_num = is_idr ? 1 : ((ctx->gop_frame_num + 1) & 0xff);
 
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
@@ -746,19 +819,44 @@ static void hivenc_device_run(void *priv)
 			hivenc_aux_free(venc, &ctx->rec_buf[0]);
 			goto err_pm;
 		}
+		ret = hivenc_aux_alloc(venc, &ctx->ptr_buf, PAGE_SIZE);
+		if (ret) {
+			hivenc_aux_free(venc, &ctx->rec_buf[1]);
+			hivenc_aux_free(venc, &ctx->rec_buf[0]);
+			goto err_pm;
+		}
+		/* Dedicated non-overlapping work pool (PME/NBI/PMEINFO/QPG/etc.) */
+		ret = hivenc_aux_alloc(venc, &ctx->work_buf, 2 * 1024 * 1024);
+		if (ret) {
+			hivenc_aux_free(venc, &ctx->ptr_buf);
+			hivenc_aux_free(venc, &ctx->rec_buf[1]);
+			hivenc_aux_free(venc, &ctx->rec_buf[0]);
+			goto err_pm;
+		}
+		memset(ctx->work_buf.vaddr, 0, ctx->work_buf.size);
 	}
+	memset(ctx->ptr_buf.vaddr, 0, 128);
 
-	src_y_iova = sbuf->map.iova;
-	src_c_iova = src_y_iova + y_stride * height;
-	strm_iova = dbuf->map.iova;
+	if (smmu_bypass) {
+		src_y_iova = ctx->rec_buf[0].dma;
+		src_c_iova = src_y_iova + y_stride * height;
+		rec_y_iova = ctx->rec_buf[1].dma;
+		rec_c_iova = rec_y_iova + rec_stride * ALIGN(height, 16);
+		strm_iova = ctx->rec_buf[1].dma;
+	} else {
+		src_y_iova = sbuf->map.iova;
+		src_c_iova = src_y_iova + y_stride * height;
+		strm_iova = dbuf->map.iova;
 
-	rec_y_iova = ctx->rec_buf[rec_idx].map.iova;
-	rec_c_iova = rec_y_iova + rec_stride * ALIGN(height, 16);
+		rec_y_iova = ctx->rec_buf[rec_idx].map.iova;
+		rec_c_iova = rec_y_iova + rec_stride * ALIGN(height, 16);
 
-	if (ctx->has_ref) {
-		ref_y_iova = ctx->rec_buf[ref_idx].map.iova;
-		ref_c_iova = ref_y_iova + rec_stride * ALIGN(height, 16);
+		if (ctx->has_ref) {
+			ref_y_iova = ctx->rec_buf[ref_idx].map.iova;
+			ref_c_iova = ref_y_iova + rec_stride * ALIGN(height, 16);
+		}
 	}
+	venc->irq_scanned = false;
 
 	is_idr = (ctx->frame_count == 0) || ctx->force_key_frame ||
 		 ((ctx->gop_size > 0) && (ctx->frame_count % ctx->gop_size == 0));
@@ -798,6 +896,14 @@ static void hivenc_device_run(void *priv)
 	vedu_write(venc, VEDU_REG_VEDU_PMV_POC_1, 0);
 
 	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_STRMADDR_L, strm_iova);
+	dev_dbg(venc->dev,
+		"imm_rd: src=%#x/%#x rec=%#x/%#x strm=%#x/%#x\n",
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_SRC_YADDR_L),
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_SRC_YADDR_H),
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_REC_YADDR_L),
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_REC_YADDR_H),
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_STRMADDR_L),
+		vedu_read(venc, VEDU_REG_VEDU_VCPI_STRMADDR_H));
 	vedu_write(venc, VEDU_REG_VEDU_VLCST_STRMBUFLEN, ctx->cap_q.sizeimage);
 
 	/* QPCFG: cr/cb offsets in 4:0 and 9:5, frame QP in 15:10 */
@@ -807,39 +913,55 @@ static void hivenc_device_run(void *priv)
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_DBLKCFG, 0);
 
 	/*
-	 * No address register may stay at IOVA 0: the PME/NBI/QPG/REF masters
-	 * all issue transactions as soon as the VEDU starts, and an access to
-	 * IOVA 0 is what latches the SMMU master fault (0x1a040 = 0x1f) and
-	 * stalls the pipeline.
+	 * Carve separate non-overlapping IOVA regions out of ctx->work_buf (2 MiB)
+	 * so PME/NBI/PMEINFO/QPG/header writes NEVER clobber rec_buf[0..1] pixels!
 	 */
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_LLILD_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_TUNLCELL_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_YH_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_CH_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFY_L0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFC_L0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFYH_L0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFCH_L0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFY_L1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFC_L1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFYH_L1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFCH_L1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMELD_L0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMELD_L1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEST_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_NBI_MVST_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_NBI_MVLD_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_ST_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_LD0_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_LD1_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_QPGLD_INF_ADDR_L, rec_y_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_SKIPWEIGHT_LD_ADDR_L, rec_y_iova);
-	vedu_write(venc, VEDU_REG_VEDU_VCPI_PMEST_STRIDE, 0);
-	vedu_write(venc, VEDU_REG_VEDU_VCPI_PMELD_STRIDE, 0);
+	{
+		u64 wbase = smmu_bypass ? ctx->work_buf.dma : ctx->work_buf.map.iova;
+		u64 pme_st = wbase + (rec_idx ? 0x080000 : 0x000000);
+		u64 pme_ld = wbase + (ref_idx ? 0x080000 : 0x000000);
+		u64 pmei_st = wbase + (rec_idx ? 0x120000 : 0x100000);
+		u64 pmei_ld = wbase + (ref_idx ? 0x120000 : 0x100000);
+		u64 nbi_buf = wbase + 0x140000;
+		u64 qpg_buf = wbase + 0x180000;
+		u64 scratch = wbase + 0x1c0000;
+		u32 pme_stride = ALIGN(ALIGN(width, 64) / 4, 64);
 
-	/* ring-buffer pointers: both at the start of the stream buffer */
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SWPTRADDR_L, strm_iova);
-	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRPTRADDR_L, strm_iova);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_LLILD_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_TUNLCELL_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_YH_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_CH_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REC_YH_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REC_CH_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFY_L0_ADDR_L,
+			       (!is_idr && ctx->has_ref) ? ref_y_iova : rec_y_iova);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFC_L0_ADDR_L,
+			       (!is_idr && ctx->has_ref) ? ref_c_iova : rec_c_iova);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFYH_L0_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFCH_L0_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFY_L1_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFC_L1_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFYH_L1_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_REFCH_L1_ADDR_L, scratch);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMELD_L0_ADDR_L, pme_ld);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMELD_L1_ADDR_L, pme_ld);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEST_ADDR_L, pme_st);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_NBI_MVST_ADDR_L, nbi_buf);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_NBI_MVLD_ADDR_L, nbi_buf);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_ST_ADDR_L, pmei_st);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_LD0_ADDR_L, pmei_ld);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_PMEINFO_LD1_ADDR_L, pmei_ld);
+		hivenc_write64(venc, VEDU_REG_VEDU_VCPI_QPGLD_INF_ADDR_L, qpg_buf);
+		hivenc_write64(venc, VEDU_REG_VEDU_SKIPWEIGHT_LD_ADDR_L, qpg_buf);
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMEST_STRIDE, pme_stride);
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMELD_STRIDE, pme_stride);
+	}
+
+	/* ring-buffer pointers: separate zeroed scratch page (not strm_iova!) */
+	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SWPTRADDR_L,
+		       smmu_bypass ? ctx->ptr_buf.dma : ctx->ptr_buf.map.iova);
+	hivenc_write64(venc, VEDU_REG_VEDU_VCPI_SRPTRADDR_L,
+		       (smmu_bypass ? ctx->ptr_buf.dma : ctx->ptr_buf.map.iova) + 64);
 
 	/* linear 8-bit stream format, CAVLC, single slice */
 	vedu_write(venc, VEDU_REG_VEDU_VCPI_STRFMT, 0);
@@ -892,13 +1014,38 @@ static void hivenc_device_run(void *priv)
 		dev_info(venc->dev, "reg_shift %#x applied\n", sh);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(hivenc_idr_template); i++) {
-		u32 val = hivenc_idr_template[i].val;
+	if (use_template) {
+		for (i = 0; i < ARRAY_SIZE(hivenc_idr_template); i++) {
+			u32 val = hivenc_idr_template[i].val;
 
-		if (hivenc_idr_template[i].reg == VEDU_REG_VEDU_VCPI_MODE)
-			val |= mode_extra;
-		vedu_write(venc, hivenc_idr_template[i].reg + reg_shift, val);
+			if (hivenc_idr_template[i].reg == VEDU_REG_VEDU_VCPI_MODE) {
+				if (fix_mode) {
+					val &= ~(BIT(8) | BIT(10) | BIT(11) | BIT(16) | BIT(30));
+					val |= BIT(28);
+					if (is_idr)
+						val |= BIT(16);
+					else
+						val |= BIT(10);
+				}
+				val |= mode_extra;
+			}
+			vedu_write(venc, hivenc_idr_template[i].reg + reg_shift, val);
+		}
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_PICSIZE_PIX,
+			   ((width - 1) & 0xffff) | (((height - 1) & 0xffff) << 16));
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_QPCFG, (ctx->qp & 0x3f) << 10);
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMEST_STRIDE,
+			   ALIGN(ALIGN(width, 64) / 4, 64));
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_PMELD_STRIDE,
+			   ALIGN(ALIGN(width, 64) / 4, 64));
+	} else {
+		vedu_write(venc, VEDU_REG_VEDU_VCPI_MODE,
+			   hivenc_vcpu_mode(ctx, is_idr) | mode_extra);
 	}
+	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 0);
+	vedu_write(venc, VEDU_REG_VEDU_VLCST_DESCRIPTOR, is_idr ? 1 : 0);
+	if (ctx->proto == HIVENC_PROTO_H264)
+		hivenc_h264_setup_frame(ctx, is_idr);
 
 	if (no_start) {
 		dev_warn(venc->dev, "no_start: VEDU programmed but not started\n");
@@ -907,7 +1054,7 @@ static void hivenc_device_run(void *priv)
 		return;
 	}
 
-	dev_info_ratelimited(venc->dev,
+	dev_dbg(venc->dev,
 		"start: mode %#x size %ux%u picsize %#x src %#llx rec %#llx strm %#llx stride %#x fmt %#x mstr40 %#x intstat %#x\n",
 		vedu_read(venc, VEDU_REG_VEDU_VCPI_MODE), width, height,
 		vedu_read(venc, VEDU_REG_VEDU_VCPI_PICSIZE_PIX),
@@ -1044,6 +1191,7 @@ static int hivenc_start_streaming(struct vb2_queue *vq, unsigned int count)
 
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		ctx->frame_count = 0;
+		ctx->gop_frame_num = 0;
 		ctx->has_ref = false;
 	}
 	return 0;
@@ -1165,8 +1313,8 @@ static int hivenc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	u32 width = clamp_t(u32, pix->width, HIVENC_MIN_WIDTH, HIVENC_MAX_WIDTH);
 	u32 height = clamp_t(u32, pix->height, HIVENC_MIN_HEIGHT, HIVENC_MAX_HEIGHT);
 
-	width = ALIGN(width, 16);
-	height = ALIGN(height, 16);
+	width &= ~1U;
+	height &= ~1U;
 
 	pix->width = width;
 	pix->height = height;
@@ -1233,6 +1381,8 @@ static const struct v4l2_ioctl_ops hivenc_ioctl_ops = {
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+	.vidioc_encoder_cmd = v4l2_m2m_ioctl_encoder_cmd,
 	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
@@ -1375,6 +1525,8 @@ static int hivenc_release(struct file *file)
 
 		hivenc_aux_free(venc, &ctx->rec_buf[0]);
 		hivenc_aux_free(venc, &ctx->rec_buf[1]);
+		hivenc_aux_free(venc, &ctx->ptr_buf);
+		hivenc_aux_free(venc, &ctx->work_buf);
 		kfree(ctx);
 	}
 	return 0;

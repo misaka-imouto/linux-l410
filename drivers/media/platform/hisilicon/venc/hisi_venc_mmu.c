@@ -206,6 +206,15 @@ void hivenc_mmu_hw_setup(struct hivenc_dev *venc)
 	hivenc_smmu_set_window(venc, 0, 0xfff80000);
 }
 
+void hivenc_mmu_hw_setup_bypass(struct hivenc_dev *venc)
+{
+	vedu_write(venc, SMMU_MSTR_GLB_BYPASS, 1);
+	hivenc_smmu_set(venc, SMMU_SCR, 1, 1, 0);
+	hivenc_smmu_set(venc, SMMU_INTCLR_NS, 0x3f, 32, 0);
+	dev_info(venc->dev, "SMMU bypass enabled (SCR=%#x MSTR_BYP=%#x)\n",
+		 vedu_read(venc, SMMU_SCR), vedu_read(venc, SMMU_MSTR_GLB_BYPASS));
+}
+
 void hivenc_mmu_powered_off(struct hivenc_dev *venc)
 {
 	struct hivenc_mmu *mmu = &venc->mmu;

@@ -116,13 +116,16 @@ struct hivenc_ctx {
 	struct hivenc_q_data cap_q; /* Compressed bitstream output */
 	struct hivenc_ctrls ctrls;
 
-	/* Internal reference and reconstruction buffers */
+	/* Internal reference, pointer, and scratch work buffers */
 	struct hivenc_aux_buf rec_buf[2];
+	struct hivenc_aux_buf ptr_buf;
+	struct hivenc_aux_buf work_buf;
 	struct hivenc_mapping rec_map[2];
 	int cur_rec_idx;
 	bool has_ref;
 
 	u32 frame_count;
+	u32 gop_frame_num;
 	bool power_cycled;
 	u32 gop_size;
 	u32 bitrate;
@@ -165,6 +168,7 @@ struct hivenc_dev {
 
 	struct hivenc_mmu mmu;
 	bool powered;
+	bool irq_scanned;
 	u32 hw_status;
 	u32 encoded_bytes;
 
@@ -187,6 +191,7 @@ static inline void vedu_write(struct hivenc_dev *venc, u32 reg, u32 val)
 int hivenc_mmu_init(struct hivenc_dev *venc);
 void hivenc_mmu_fini(struct hivenc_dev *venc);
 void hivenc_mmu_hw_setup(struct hivenc_dev *venc);
+void hivenc_mmu_hw_setup_bypass(struct hivenc_dev *venc);
 void hivenc_mmu_powered_off(struct hivenc_dev *venc);
 int hivenc_mmu_map_sgt(struct hivenc_dev *venc, struct sg_table *sgt,
 		       size_t size, struct hivenc_mapping *map);
