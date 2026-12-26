@@ -39,7 +39,7 @@
 #define ECHUB_MAX_DATA		8
 #define ECHUB_XFER_GAP_US	10000	/* the vendor driver waits 10 ms between requests */
 #define ECHUB_BUSY_BACKOFF_MS	25	/* the EC answers "busy" while its own work runs */
-#define ECHUB_XFER_TRIES	3
+#define ECHUB_XFER_TRIES	5	/* up to 250 ms cumulative backoff for EC busy windows */
 
 struct huawei_echub {
 	struct device *dev;
