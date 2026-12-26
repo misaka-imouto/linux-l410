@@ -664,11 +664,16 @@ source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/huawei-fingerprint/Kconfig"
 
 config HISI_JPEGENC
-	tristate "HiSilicon Kirin 990 hardware JPEG encoder (bring-up)"
-	depends on ARCH_HISI || COMPILE_TEST
+	tristate "HiSilicon Kirin 990 V4L2 M2M hardware JPEG encoder"
+	depends on (ARCH_HISI || COMPILE_TEST) && VIDEO_DEV
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_SG
+	select IOMMU_IO_PGTABLE_LPAE
+	select GENERIC_ALLOCATOR
 	help
-	  Minimal probe for the JPGENC block at 0xE8000000.  Powers the ISP
-	  subsystem, enables the JPEG clocks and checks that the register file
-	  answers writes.  The camera/JPEG encoder itself is not implemented yet.
+	  V4L2 mem2mem hardware JPEG encoder driver for the Kirin 990 JPGENC
+	  block at 0xE8000000 (subctrl 0xE8004000, CVDR 0xE8006000, private
+	  LPAE SMMU 0xE8020000). Encodes NV12 frames up to 4K/8K into JFIF
+	  JPEG with quality control and DMABUF support.
 
 endmenu
