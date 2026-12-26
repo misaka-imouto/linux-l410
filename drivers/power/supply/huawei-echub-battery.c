@@ -55,6 +55,8 @@ struct echub_battery {
 	int full_mah;
 	int temp_dk;			/* 0.1 K */
 	int alarm;
+	int cell1_mv;
+	int cell2_mv;
 	int design_mah;
 	int design_mv;
 	int cycles;
@@ -108,6 +110,7 @@ static int echub_bat_update(struct echub_battery *bat)
 {
 	struct huawei_echub *ec = bat->ec;
 	int state, capacity, voltage, current_ma, charge, full, temp, alarm;
+	int cell1, cell2;
 	bool present, changed;
 
 	state = huawei_echub_read_u8(ec, ECHUB_REG_INFO, ECHUB_INFO_BAT_STATE);
@@ -145,6 +148,12 @@ static int echub_bat_update(struct echub_battery *bat)
 	if (alarm < 0)
 		return alarm;
 
+	/* Per-cell voltages (non-fatal if EC is busy) */
+	cell1 = huawei_echub_read_u16_pair(ec, ECHUB_INFO_BAT_CELL1_MV_LO,
+					   ECHUB_INFO_BAT_CELL1_MV_HI);
+	cell2 = huawei_echub_read_u16_pair(ec, ECHUB_INFO_BAT_CELL2_MV_LO,
+					   ECHUB_INFO_BAT_CELL2_MV_HI);
+
 	guard(mutex)(&bat->lock);
 	/* The EC updates REMAINING/FULL (1 mAh steps) long before RSOC moves a
 	 * whole percent. Without these two terms no power_supply_changed() is
@@ -165,6 +174,10 @@ static int echub_bat_update(struct echub_battery *bat)
 	bat->full_mah = full;
 	bat->temp_dk = temp;
 	bat->alarm = alarm;
+	if (cell1 > 0)
+		bat->cell1_mv = cell1;
+	if (cell2 > 0)
+		bat->cell2_mv = cell2;
 	bat->valid = true;
 	return changed;
 }
@@ -316,6 +329,10 @@ static int echub_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = bat->current_ma * 1000;
 		break;
+	/* mA * mV = uW (non-negative instantaneous magnitude per power_supply ABI) */
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		val->intval = abs(bat->current_ma) * bat->voltage_mv;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		val->intval = bat->charge_mah * 1000;
 		break;
@@ -359,6 +376,7 @@ static const enum power_supply_property echub_bat_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_POWER_NOW,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
@@ -368,6 +386,53 @@ static const enum power_supply_property echub_bat_props[] = {
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
+
+static ssize_t cell1_voltage_uv_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct echub_battery *bat = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&bat->lock);
+	if (!bat->valid || !bat->present || !bat->cell1_mv)
+		return -ENODATA;
+	return sysfs_emit(buf, "%d\n", bat->cell1_mv * 1000);
+}
+static DEVICE_ATTR_RO(cell1_voltage_uv);
+
+static ssize_t cell2_voltage_uv_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct echub_battery *bat = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&bat->lock);
+	if (!bat->valid || !bat->present || !bat->cell2_mv)
+		return -ENODATA;
+	return sysfs_emit(buf, "%d\n", bat->cell2_mv * 1000);
+}
+static DEVICE_ATTR_RO(cell2_voltage_uv);
+
+static ssize_t cell_voltage_diff_uv_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct echub_battery *bat = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&bat->lock);
+	if (!bat->valid || !bat->present || !bat->cell1_mv || !bat->cell2_mv)
+		return -ENODATA;
+	return sysfs_emit(buf, "%d\n", abs(bat->cell1_mv - bat->cell2_mv) * 1000);
+}
+static DEVICE_ATTR_RO(cell_voltage_diff_uv);
+
+static struct attribute *echub_bat_attrs[] = {
+	&dev_attr_cell1_voltage_uv.attr,
+	&dev_attr_cell2_voltage_uv.attr,
+	&dev_attr_cell_voltage_diff_uv.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(echub_bat);
 
 static const struct power_supply_desc echub_bat_desc = {
 	.name = "echub-battery",
@@ -446,11 +511,13 @@ static int echub_battery_probe(struct platform_device *pdev)
 	/* teardown runs in reverse: interrupt, then the work items, then the supplies */
 	cfg.drv_data = bat;
 	cfg.fwnode = dev_fwnode(dev);
+	cfg.attr_grp = echub_bat_groups;
 	bat->bat = devm_power_supply_register(dev, &echub_bat_desc, &cfg);
 	if (IS_ERR(bat->bat))
 		return dev_err_probe(dev, PTR_ERR(bat->bat), "failed to register battery\n");
 
 	cfg.fwnode = NULL;
+	cfg.attr_grp = NULL;
 	cfg.supplied_to = echub_ac_supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(echub_ac_supplied_to);
 	bat->ac = devm_power_supply_register(dev, &echub_ac_desc, &cfg);

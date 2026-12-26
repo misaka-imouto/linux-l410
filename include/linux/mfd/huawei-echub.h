@@ -17,6 +17,10 @@ struct huawei_echub;
 #define ECHUB_REG_COMMAND		0x02b2
 
 /* ECHUB_REG_INFO arguments */
+#define ECHUB_INFO_BAT_CELL1_MV_LO	0x5a	/* cell 1 voltage, mV */
+#define ECHUB_INFO_BAT_CELL1_MV_HI	0x5b
+#define ECHUB_INFO_BAT_CELL2_MV_LO	0x5c	/* cell 2 voltage, mV */
+#define ECHUB_INFO_BAT_CELL2_MV_HI	0x5d
 #define ECHUB_INFO_BAT_STATE		0x81	/* BIT(1): battery present */
 #define ECHUB_INFO_BAT_ALARM		0x82	/* BIT(4) failure, BIT(5) hot, BIT(6) overvoltage */
 #define ECHUB_INFO_BAT_RSOC		0x90	/* relative state of charge, % */
