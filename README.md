@@ -19,14 +19,17 @@ needed to run it on the Huawei Qingyun L410 laptop. Everything L410-specific is 
 | USB 3.1 + 板载 hub、摄像头 | `dwc3-kirin990`、`phy-kirin990-usb3` | 正常 |
 | 有线网 RTL8168 | `pcie-kport` + 主线 `r8169` | 正常 |
 | WiFi / 蓝牙 Hi1103 | `drivers/staging/hi110x`（厂商驱动移植） | WPA2/WPA3 可用，蓝牙可用 |
-| 显示 eDP 2160×1440 | `kirin990-dss`（接管 UEFI 点亮的管线） | 60 Hz，关屏整条链断电，硬件光标 |
-| GPU Mali-G76 MP16 | 主线 Panfrost | Mesa panfrost，OpenGL ES 3.1 / OpenGL 3.1 |
-| 视频解码 VDH | `hisi-vdec`（新写的 V4L2 无状态解码驱动） | H.264、HEVC Main/Main10、VP9 profile 0/2、VP8、MPEG-2；GStreamer 自动使用，Chromium 的设置见 l410-mainline |
-| 声卡 Hi6405 + 2×TAS2562 | `sound/soc/hisilicon/hi6405`（厂商驱动移植） | 扬声器、耳机、内置麦克风 |
-| 键盘、触控板、电池、合盖 | i2c-hid、`huawei-echub` EC 驱动 | 正常 |
+| 显示 eDP 2160×1440 + DP/HDMI 外接 | `kirin990-dss`、`kirin990-dp` + RTD2172 | 内屏 60 Hz 硬件光标、关屏整链断电；外接 HDMI / Type-C DP 双屏扩展显示 |
+| GPU Mali-G76 MP16 | 主线 Panfrost | Mesa panfrost，OpenGL ES 3.1 / OpenGL 3.1；`panvk` 可用（非 conformant） |
+| 视频解码 VDH | `hisi-vdec`（V4L2 无状态解码驱动） | H.264、HEVC Main/Main10、VP9 profile 0/2、VP8、MPEG-2；GStreamer / VA-API / Chromium 可用 |
+| 视频编码 VENC | `hisi-venc`（V4L2 状态式 mem2mem） | H.264、HEVC（H.265）至 4K，原生 NV12/NV21/YU12、DMABUF，配套统一 VA-API 驱动见 l410-mainline |
+| 硬件 JPEG 编码 JPGENC | `hisi-jpegenc`（V4L2 mem2mem） | NV12 → JPEG 至 4K，支持 DMABUF 与质量控制（1–100） |
+| 电源键指纹识别 | `tzdriver`（iTrustee TEE）+ `huawei-fingerprint` | FPC1020/1025，配合用户态 `l410-fprintd-shim` 支持桌面与 sudo 认证 |
+| 声卡 Hi6405 + 2×TAS2562 / 2×CS35L36 | `sound/soc/hisilicon/hi6405`（厂商驱动移植） | 扬声器、耳机、内置麦克风（按 KLVU-WDU0B/WDU0 板型自动匹配功放） |
+| 键盘、触控板、电池、合盖 | i2c-hid、`huawei-echub` EC 驱动 | 正常，支持按键/开盖 s2idle 唤醒 |
 | 系统睡眠 | `kirin990-sr` | s2idle 默认可用；deep 唤醒后会冷启动 |
 
-不支持：DP/HDMI 输出、指纹、硬件视频编码。
+受限于硬件/固件不支持：KVM 虚拟化（固件仅给 EL1）、风扇转速读取（EC 未暴露）、UFS 内联加密（需安全世界写入密钥）、休眠 S4（TEE 恢复阶段硬挂）。
 
 ## 编译
 
