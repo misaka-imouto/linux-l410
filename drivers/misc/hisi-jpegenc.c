@@ -1,31 +1,50 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * HiSilicon Kirin 990 (ISP/VCodec) hardware JPEG encoder - bring-up.
+ * HiSilicon Kirin 990 (ISP/VCodec) V4L2 mem2mem hardware JPEG encoder (JPGENC)
  *
- * The JPGENC block is at 0xE8000000, behind the ISP subsystem, with its write
- * DMA going through the CVDR at 0xE8006000 and a private SMMU at 0xE8020000.
- * This driver is a minimal, test-only implementation: power on, load the
- * vendor Huffman/quantisation tables, point the input at a DMA-coherent NV12
- * frame, point the CVDR at an output buffer and start one 320x240 encode.
- * It is deliberately not a V4L2 driver yet.
+ * Hardware blocks:
+ *   - JPGENC core:  0xE8000000 (size 0x1000)
+ *   - subctrl:      0xE8004000 (clock enable +0x100, merged IRQ +0x110..0x118)
+ *   - CVDR DMA:     0xE8006000 (write port 25, read port 4)
+ *   - private SMMU: 0xE8020000 (ARMv7 LPAE stage-1, non-coherent page walk)
  */
+
 #include <linux/clk.h>
 #include <linux/delay.h>
-#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/genalloc.h>
+#include <linux/io.h>
 #include <linux/io-pgtable.h>
 #include <linux/iommu.h>
-#include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
-#include <linux/seq_file.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
+#include <linux/videodev2.h>
+
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
+#include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-sg.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "hisi-jpegenc-tables.h"
 
-/* JPGENC */
+#define HJPEG_NAME		"hisi-jpegenc"
+#define HJPEG_MIN_W		32
+#define HJPEG_MIN_H		32
+#define HJPEG_MAX_W		8192
+#define HJPEG_MAX_H		8192
+#define HJPEG_DEFAULT_W		1280
+#define HJPEG_DEFAULT_H		720
+
+/* JPGENC core registers */
 #define JPGENC_ENCODE		0x04
 #define JPGENC_INIT		0x08
 #define JPGENC_HRIGHT1		0x18
@@ -42,9 +61,10 @@
 #define JPGENC_TAC1_LEN		0x4c
 #define JPGENC_TDC1_LEN		0x50
 #define JPGENC_ERROR_RIS	0x6c
+#define JPGENC_ERROR_ICR	0x74
 #define JPGENC_STATUS_RIS	0x80
 #define JPGENC_STATUS_ICR	0x88
-#define JPGENC_ERROR_ICR	0x74
+#define JPGENC_JPE_CONFIG	0x90
 #define JPGENC_Y_ADDR		0x94
 #define JPGENC_UV_ADDR		0x98
 #define JPGENC_STRIDE		0x9c
@@ -56,11 +76,7 @@
 #define JPGENC_INPUT_SWAP	0x124
 #define JPGENC_FORCE_CLK_ON	0x130
 
-/*
- * CVDR write port 25 (huawei,cvdr = <type, rd-port, wr-port> = <0 4 0x19>).
- * The "update" register set is the one the vendor uses when
- * huawei,wr_port_addr_update is non-zero.
- */
+/* CVDR write port 25 (update group) & read port 4 */
 #define CVDR_VP_WR_CFG_25	0x1c0
 #define CVDR_VP_WR_AXI_FS_25	0x1c4
 #define CVDR_VP_WR_AXI_LINE_25	0x1c8
@@ -69,22 +85,27 @@
 #define CVDR_NR_RD_CFG_4	0x1570
 #define CVDR_NR_RD_LIMIT_4	0x1578
 
-/* SMMU */
+/* Private SMMU */
 #define SMMU_GLOBAL_BYPASS	0x00
 #define SMMU_SMRX_NS(n)		(0x20 + 4 * (n))
 
-#define PIX_FMT_D64		0x1E
+#define PIX_FMT_D64		0x1e
 #define JPEG_IOVA_START		0x10000000UL
 #define JPEG_IOVA_END		0xe0000000UL
-#define JPGENC_HEAD_SIZE	640
-#define JPGENC_OUT_SIZE		(512 * 1024)
+#define JPGENC_HEAD_RESERVE	640
 
-struct jpeg_mmu_map {
+struct hjpeg_vb2_buf {
+	struct v4l2_m2m_buffer m2m;
 	u64 iova;
-	size_t size;
+	size_t mapped_size;
 };
 
-struct jpeg_mmu {
+static inline struct hjpeg_vb2_buf *vb_to_hjpeg(struct vb2_buffer *vb)
+{
+	return container_of(vb, struct hjpeg_vb2_buf, m2m.vb.vb2_buf);
+}
+
+struct hjpeg_mmu {
 	struct io_pgtable_ops *ops;
 	struct io_pgtable_cfg cfg;
 	struct gen_pool *pool;
@@ -94,8 +115,14 @@ struct jpeg_mmu {
 	bool ready;
 };
 
-struct hisi_jpegenc {
+struct hjpeg_dev {
 	struct device *dev;
+	struct v4l2_device v4l2_dev;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct video_device vdev;
+	struct mutex vdev_lock;
+	struct mutex hw_lock;
+
 	void __iomem *regs;
 	void __iomem *subctrl;
 	void __iomem *cvdr;
@@ -108,88 +135,263 @@ struct hisi_jpegenc {
 	struct clk *pclk;
 
 	bool powered;
-	struct jpeg_mmu mmu;
-
-	u8 *out;
-	dma_addr_t out_dma;
-	size_t out_size;
-	u32 byte_cnt;
-	bool have_image;
-	struct dentry *dbg;
+	int open_cnt;
+	struct hjpeg_mmu mmu;
+	u8 cur_q_luma[64];
+	u8 cur_q_chroma[64];
+	int cur_quality;
 };
 
-static bool do_probe;
-module_param(do_probe, bool, 0644);
-MODULE_PARM_DESC(do_probe, "power the JPEG block at probe (0 = map resources only)");
-
-static bool test;
-module_param(test, bool, 0644);
-MODULE_PARM_DESC(test, "run one 320x240 NV12 encode at probe");
-static bool flat;
-module_param(flat, bool, 0644);
-MODULE_PARM_DESC(flat, "fill the test frame with constant 128 instead of a gradient");
-static uint sync_cfg = 0x5;
-module_param(sync_cfg, uint, 0644);
-MODULE_PARM_DESC(sync_cfg, "JPGENC_SYNCCFG value (source bit0, sram_noopt bit2)");
-static uint prefetch_cfg = 0x974;
-module_param(prefetch_cfg, uint, 0644);
-MODULE_PARM_DESC(prefetch_cfg, "JPGENC_PREFETCH value (vendor PC_DRV: 0x974, EN=bit0)");
-static uint jpeg_config;
-module_param(jpeg_config, uint, 0644);
-MODULE_PARM_DESC(jpeg_config, "JPGENC_JPE_CONFIG_REG value");
-static bool seq;
-module_param(seq, bool, 0644);
-MODULE_PARM_DESC(seq, "run a G,G,F,F,G,G sequence in encode_test");
-static uint sweep;
-module_param(sweep, uint, 0644);
-MODULE_PARM_DESC(sweep, "0=off, 1=single-bit, 2=pairwise, 4=16-bit values (or them)");
-static uint sweep_max = 0xff;
-module_param(sweep_max, uint, 0644);
-MODULE_PARM_DESC(sweep_max, "last value for sweep=4 (default 0xff)");
-static uint sweep_reg = 0xffffffff;
-module_param(sweep_reg, uint, 0644);
-MODULE_PARM_DESC(sweep_reg, "limit the value sweep to one register offset");
-static bool use_smmu;
-module_param(use_smmu, bool, 0644);
-MODULE_PARM_DESC(use_smmu, "translate JPEG buffers through the ISP SMMU page table");
-static uint cvdr_start;
-module_param(cvdr_start, uint, 0644);
-MODULE_PARM_DESC(cvdr_start, "first CVDR offset for sweep=8");
-static uint cvdr_end = 0x200;
-module_param(cvdr_end, uint, 0644);
-MODULE_PARM_DESC(cvdr_end, "last CVDR offset for sweep=8");
-
-static const struct of_device_id hisi_jpegenc_of_match[] = {
-	{ .compatible = "huawei,hjpeg" },
-	{ }
+struct hjpeg_ctx {
+	struct v4l2_fh fh;
+	struct hjpeg_dev *dev;
+	struct v4l2_ctrl_handler ctrl_hdl;
+	u32 width;
+	u32 height;
+	u32 y_stride;
+	u32 in_sizeimage;
+	u32 out_sizeimage;
+	int quality;
 };
-MODULE_DEVICE_TABLE(of, hisi_jpegenc_of_match);
 
-static void jw(struct hisi_jpegenc *j, u32 off, u32 val)
+static inline struct hjpeg_ctx *file_to_ctx(struct file *file)
+{
+	return container_of(file->private_data, struct hjpeg_ctx, fh);
+}
+
+static inline void jw(struct hjpeg_dev *j, u32 off, u32 val)
 {
 	writel(val, j->regs + off);
 }
 
-static u32 jr(struct hisi_jpegenc *j, u32 off)
+static inline u32 jr(struct hjpeg_dev *j, u32 off)
 {
 	return readl(j->regs + off);
 }
 
-static void table_data(struct hisi_jpegenc *j, const u8 *data, int n)
+/* ------------------------------------------------------------------ SMMU */
+
+static void hjpeg_tlb_flush_all(void *cookie) {}
+static void hjpeg_tlb_flush_walk(unsigned long iova, size_t size,
+				 size_t granule, void *cookie) {}
+
+static const struct iommu_flush_ops hjpeg_flush_ops = {
+	.tlb_flush_all = hjpeg_tlb_flush_all,
+	.tlb_flush_walk = hjpeg_tlb_flush_walk,
+};
+
+static int hjpeg_mmu_init(struct hjpeg_dev *j)
+{
+	struct hjpeg_mmu *m = &j->mmu;
+
+	if (m->ready)
+		return 0;
+
+	m->cfg = (struct io_pgtable_cfg) {
+		.pgsize_bitmap	= SZ_4K,
+		.ias		= 32,
+		.oas		= 40,
+		.coherent_walk	= false, /* Kirin 990 SMMU is non-coherent */
+		.tlb		= &hjpeg_flush_ops,
+		.iommu_dev	= j->dev,
+		.quirks		= IO_PGTABLE_QUIRK_ARM_NS,
+	};
+	m->ops = alloc_io_pgtable_ops(ARM_32_LPAE_S1, &m->cfg, j);
+	if (!m->ops)
+		return -ENOMEM;
+
+	m->pool = gen_pool_create(PAGE_SHIFT, -1);
+	if (!m->pool)
+		goto err_ops;
+	if (gen_pool_add(m->pool, JPEG_IOVA_START,
+			 JPEG_IOVA_END - JPEG_IOVA_START, -1))
+		goto err_pool;
+
+	m->err_va = dma_alloc_coherent(j->dev, PAGE_SIZE, &m->err_dma, GFP_KERNEL);
+	if (!m->err_va)
+		goto err_pool;
+
+	m->ttbr = m->cfg.arm_lpae_s1_cfg.ttbr;
+	m->ready = true;
+	return 0;
+
+err_pool:
+	gen_pool_destroy(m->pool);
+	m->pool = NULL;
+err_ops:
+	free_io_pgtable_ops(m->ops);
+	m->ops = NULL;
+	return -ENOMEM;
+}
+
+static void hjpeg_mmu_fini(struct hjpeg_dev *j)
+{
+	struct hjpeg_mmu *m = &j->mmu;
+
+	if (!m->ready)
+		return;
+	if (m->err_va)
+		dma_free_coherent(j->dev, PAGE_SIZE, m->err_va, m->err_dma);
+	if (m->pool)
+		gen_pool_destroy(m->pool);
+	if (m->ops)
+		free_io_pgtable_ops(m->ops);
+	memset(m, 0, sizeof(*m));
+}
+
+static void hjpeg_mmu_unmap_sgt(struct hjpeg_dev *j, u64 iova, size_t size)
+{
+	unsigned long cur = iova;
+	size_t remain = size;
+
+	if (!iova || !size || !j->mmu.ready)
+		return;
+	while (remain) {
+		size_t got = j->mmu.ops->unmap_pages(j->mmu.ops, cur, SZ_4K,
+						     remain / SZ_4K, NULL);
+		if (!got)
+			break;
+		cur += got;
+		remain -= got;
+	}
+	gen_pool_free(j->mmu.pool, iova, size);
+}
+
+static int hjpeg_mmu_map_sgt(struct hjpeg_dev *j, struct sg_table *sgt,
+			     size_t size, u64 *out_iova, size_t *out_size)
+{
+	size_t aligned = PAGE_ALIGN(size);
+	unsigned long iova, cur;
+	size_t mapped_total = 0;
+	struct scatterlist *sg;
+	unsigned int i;
+	int ret = 0;
+
+	iova = gen_pool_alloc(j->mmu.pool, aligned);
+	if (!iova)
+		return -ENOMEM;
+
+	cur = iova;
+	for_each_sgtable_sg(sgt, sg, i) {
+		phys_addr_t pa = sg_phys(sg);
+		size_t len = min_t(size_t, sg->length, aligned - mapped_total);
+
+		if (!len)
+			break;
+		while (len) {
+			size_t got = 0;
+
+			ret = j->mmu.ops->map_pages(j->mmu.ops, cur, pa, SZ_4K,
+						    len / SZ_4K,
+						    IOMMU_READ | IOMMU_WRITE,
+						    GFP_KERNEL, &got);
+			cur += got;
+			pa += got;
+			len -= got;
+			mapped_total += got;
+			if (ret)
+				break;
+		}
+		if (ret)
+			break;
+	}
+	if (ret) {
+		hjpeg_mmu_unmap_sgt(j, iova, mapped_total);
+		return ret;
+	}
+	*out_iova = iova;
+	*out_size = aligned;
+	return 0;
+}
+
+static void hjpeg_smmu_setup(struct hjpeg_dev *j)
+{
+	u64 ttbr = j->mmu.ttbr;
+	u64 err = j->mmu.err_dma;
+	u32 scr, fama0, fama1, msb;
+	int i;
+
+	scr = readl(j->smmu + SMMU_GLOBAL_BYPASS);
+	scr &= ~BIT(0);
+	scr &= ~(0xf << 16);
+	scr |= (5 << 16);
+	scr &= ~(0x3f << 20);
+	scr |= (0x1d << 20);
+	writel(scr, j->smmu + SMMU_GLOBAL_BYPASS);
+
+	writel(0xff, j->smmu + 0x1c);
+	writel(0x00, j->smmu + 0x10);
+
+	writel(lower_32_bits(ttbr), j->smmu + 0x204);
+	writel(readl(j->smmu + 0x20c) | BIT(0), j->smmu + 0x20c);
+
+	fama1 = readl(j->smmu + 0x224);
+	fama1 = (fama1 & ~0x7f) | (upper_32_bits(ttbr) & 0x7f);
+	writel(fama1, j->smmu + 0x224);
+
+	fama0 = readl(j->smmu + 0x220);
+	fama0 |= BIT(7);
+	writel(fama0, j->smmu + 0x220);
+
+	writel(lower_32_bits(err), j->smmu + 0x304);
+	writel(lower_32_bits(err), j->smmu + 0x308);
+	msb = readl(j->smmu + 0x300);
+	msb &= ~(0x7f | (0x7f << 16));
+	msb |= ((upper_32_bits(err) & 0x7f) |
+		((upper_32_bits(err) & 0x7f) << 16));
+	writel(msb, j->smmu + 0x300);
+
+	/* Stream IDs 0, 4, 5: LPAE translation enabled */
+	for (i = 0; i < 3; i++) {
+		u32 id = (i == 0) ? 0 : (i == 1) ? 4 : 5;
+
+		writel(readl(j->smmu + SMMU_SMRX_NS(id)) & ~BIT(0),
+		       j->smmu + SMMU_SMRX_NS(id));
+	}
+}
+
+/* ------------------------------------------------------------------ HW */
+
+static void table_data(struct hjpeg_dev *j, const u8 *data, int n)
 {
 	int i;
 
 	for (i = 0; i + 1 < n; i += 2)
-		jw(j, JPGENC_TABLE_DATA, (data[i] << 8) | data[i + 1]);
+		jw(j, JPGENC_TABLE_DATA, ((u32)data[i] << 8) | data[i + 1]);
 }
 
-static void table_write(struct hisi_jpegenc *j, u8 id, const u8 *data, int n)
+static void hjpeg_scale_qtable(u8 *dst, const u8 *base, int quality)
 {
-	jw(j, JPGENC_TABLE_ID, id);
-	table_data(j, data, n);
+	/* Vendor luma/chroma_qtable1 are calibrated around IJG quality 85 (scale=30) */
+	int scale = (quality < 50) ? (5000 / quality) : (200 - quality * 2);
+	int i;
+
+	for (i = 0; i < 64; i++) {
+		int v = ((int)base[i] * scale + 15) / 30;
+		dst[i] = clamp_t(int, v, 1, 255);
+	}
 }
 
-static void huff_init(struct hisi_jpegenc *j)
+static void hjpeg_load_qtables(struct hjpeg_dev *j, int quality)
+{
+	if (j->cur_quality == quality)
+		return;
+
+	hjpeg_scale_qtable(j->cur_q_luma, luma_qtable1, quality);
+	hjpeg_scale_qtable(j->cur_q_chroma, chroma_qtable1, quality);
+
+	jw(j, JPGENC_TABLE_ID, 0);
+	table_data(j, j->cur_q_luma, 64);
+	jw(j, JPGENC_TABLE_ID, 1);
+	table_data(j, j->cur_q_chroma, 64);
+	jw(j, JPGENC_TABLE_ID, 2);
+	table_data(j, luma_qtable2, 64);
+	jw(j, JPGENC_TABLE_ID, 3);
+	table_data(j, chroma_qtable2, 64);
+	j->cur_quality = quality;
+}
+
+static void hjpeg_hw_init(struct hjpeg_dev *j)
 {
 	jw(j, JPGENC_TDC0_LEN, ARRAY_SIZE(luma_dc_bits) + ARRAY_SIZE(luma_dc_value));
 	jw(j, JPGENC_TABLE_ID, 4);
@@ -210,703 +412,54 @@ static void huff_init(struct hisi_jpegenc *j)
 	jw(j, JPGENC_TABLE_ID, 7);
 	table_data(j, chroma_ac_bits, ARRAY_SIZE(chroma_ac_bits));
 	table_data(j, chroma_ac_value, ARRAY_SIZE(chroma_ac_value));
-}
 
-static void qtable_init(struct hisi_jpegenc *j)
-{
-	table_write(j, 0, luma_qtable1, ARRAY_SIZE(luma_qtable1));
-	table_write(j, 1, chroma_qtable1, ARRAY_SIZE(chroma_qtable1));
-	table_write(j, 2, luma_qtable2, ARRAY_SIZE(luma_qtable2));
-	table_write(j, 3, chroma_qtable2, ARRAY_SIZE(chroma_qtable2));
-}
+	j->cur_quality = -1;
+	hjpeg_load_qtables(j, 85);
 
-static void hw_init(struct hisi_jpegenc *j)
-{
-	huff_init(j);
-	qtable_init(j);
-	jw(j, JPGENC_PREFETCH, prefetch_cfg);
+	jw(j, JPGENC_PREFETCH, 0x975);
 	jw(j, JPGENC_RESTART, 0);
-	jw(j, JPGENC_SYNCCFG, sync_cfg);
-	jw(j, 0x90, jpeg_config);
+	jw(j, JPGENC_SYNCCFG, 0x5);
+	jw(j, JPGENC_JPE_CONFIG, 0);
 }
 
-static void smmu_bypass(struct hisi_jpegenc *j)
+static int hjpeg_power_on(struct hjpeg_dev *j)
 {
-	u32 scr, fama;
-	int i;
+	int ret;
 
-	if (!j->smmu)
-		return;
-
-	/*
-	 * Match the vendor do_cfg_smmu() bypass path: keep global translation
-	 * on (glb_bypass = 0), enable per-SID bypass for the three JPEG stream
-	 * IDs, then program the FAMA bypass high bits.  Setting the global
-	 * bypass bit alone left the JPGENC reading a fixed address.
-	 */
-	scr = readl(j->smmu + SMMU_GLOBAL_BYPASS);
-	scr &= ~BIT(0);
-	scr &= ~(0xf << 16);
-	scr |= (5 << 16);		/* ptw_pf, huawei,qos_update = 1 */
-	scr &= ~(0x3f << 20);
-	scr |= (0x1d << 20);		/* ptw_mid */
-	writel(scr, j->smmu + SMMU_GLOBAL_BYPASS);
-
-	for (i = 0; i < 3; i++) {
-		u32 id = (i == 0) ? 0 : (i == 1) ? 4 : 5;
-
-		writel(readl(j->smmu + SMMU_SMRX_NS(id)) | BIT(0),
-		       j->smmu + SMMU_SMRX_NS(id));
-	}
-
-	/* FAMA_CTRL1_NS bits 8..13: bypass MSB (buffers are below 4 GB) */
-	fama = readl(j->smmu + 0x224);
-	fama &= ~(0x3f << 8);
-	writel(fama, j->smmu + 0x224);
-}
-
-static void cvdr_config(struct hisi_jpegenc *j, dma_addr_t out, u32 out_size,
-			u32 width, u32 height)
-{
-	u32 last_page = (out + out_size) >> 15;
-	u32 start = (out + JPGENC_HEAD_SIZE) >> 4;
-	u32 cfg, line, ifcfg;
-
-	/* 34-bit address + 5-bit pixel format (PIX_FMT_D64) */
-	cfg = (PIX_FMT_D64 & 0x1f) | BIT(5) | ((last_page & 0x7ffff) << 13);
-	writel(cfg, j->cvdr + CVDR_VP_WR_CFG_25);
-
-	/* U_VP_WR_AXI_FS_UPDATE: 30-bit address at bit 2 */
-	writel((start & 0x3fffffff) << 2, j->cvdr + CVDR_VP_WR_AXI_FS_25);
-
-	/* U_VP_WR_AXI_LINE_UPDATE_2: stride 11 bits, wstrb at 11, wrap at 15 */
-	line = 0x3f | (0xf << 11) | (0x3fff << 15);
-	writel(line, j->cvdr + CVDR_VP_WR_AXI_LINE_25);
-
-	ifcfg = readl(j->cvdr + CVDR_VP_WR_IF_CFG_25);
-	writel(ifcfg | BIT(31), j->cvdr + CVDR_VP_WR_IF_CFG_25);
-
-	/* access limiter 2 in all four slots */
-	writel(0x2222, j->cvdr + CVDR_LIMITER_25);
-}
-
-static void cvdr_rd_config(struct hisi_jpegenc *j)
-{
-	u32 cfg = readl(j->cvdr + CVDR_NR_RD_CFG_4);
-
-	/* allocated DU = 0x0f (huawei,cvdr_limiter_du), enable read port */
-	cfg &= ~(0x1f << 5);
-	cfg |= (0x0f << 5) | BIT(17) | BIT(18) | BIT(31);
-	writel(cfg, j->cvdr + CVDR_NR_RD_CFG_4);
-
-	/* four access limiters = 0x0f, reload = 0x0f */
-	writel(0x0fffffff, j->cvdr + CVDR_NR_RD_LIMIT_4);
-}
-
-
-/* ------------------------------------------------------------------ sweep */
-
-
-/* ------------------------------------------------------------------ SMMU */
-
-static void jpeg_mmu_tlb_flush_all(void *cookie)
-{
-}
-
-static void jpeg_mmu_tlb_flush_walk(unsigned long iova, size_t size,
-				    size_t granule, void *cookie)
-{
-}
-
-static const struct iommu_flush_ops jpeg_mmu_flush_ops = {
-	.tlb_flush_all = jpeg_mmu_tlb_flush_all,
-	.tlb_flush_walk = jpeg_mmu_tlb_flush_walk,
-};
-
-static int jpeg_mmu_init(struct hisi_jpegenc *j)
-{
-	struct jpeg_mmu *m = &j->mmu;
-
-	if (m->ready)
+	if (j->powered)
 		return 0;
-
-	m->cfg = (struct io_pgtable_cfg) {
-		.pgsize_bitmap	= SZ_4K,
-		.ias		= 32,
-		.oas		= 40,
-		.coherent_walk	= true,
-		.tlb		= &jpeg_mmu_flush_ops,
-		.iommu_dev	= j->dev,
-		.quirks		= IO_PGTABLE_QUIRK_ARM_NS,
-	};
-	m->ops = alloc_io_pgtable_ops(ARM_32_LPAE_S1, &m->cfg, j);
-	if (!m->ops)
-		return -ENOMEM;
-
-	m->pool = gen_pool_create(PAGE_SHIFT, -1);
-	if (!m->pool)
-		goto err_ops;
-	if (gen_pool_add(m->pool, JPEG_IOVA_START, JPEG_IOVA_END - JPEG_IOVA_START, -1))
-		goto err_pool;
-
-	m->err_va = dma_alloc_coherent(j->dev, PAGE_SIZE, &m->err_dma, GFP_KERNEL);
-	if (!m->err_va)
-		goto err_pool;
-
-	m->ttbr = m->cfg.arm_lpae_s1_cfg.ttbr;
-	m->ready = true;
-	dev_info(j->dev, "SMMU page table at %#llx (err page %pad)\n",
-		 m->ttbr, &m->err_dma);
-	return 0;
-
-err_pool:
-	gen_pool_destroy(m->pool);
-	m->pool = NULL;
-err_ops:
-	free_io_pgtable_ops(m->ops);
-	m->ops = NULL;
-	return -ENOMEM;
-}
-
-static u64 jpeg_mmu_map(struct hisi_jpegenc *j, dma_addr_t phys, size_t size)
-{
-	struct jpeg_mmu *m = &j->mmu;
-	unsigned long iova;
-	size_t mapped;
-
-	size = PAGE_ALIGN(size);
-	iova = gen_pool_alloc(m->pool, size);
-	if (!iova)
-		return 0;
-	{
-		size_t got = 0;
-		int ret;
-
-		ret = m->ops->map_pages(m->ops, iova, phys, SZ_4K, size / SZ_4K,
-					IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
-					&got);
-		mapped = got;
-		if (ret || mapped != size) {
-			gen_pool_free(m->pool, iova, size);
-			return 0;
-		}
-	}
-	return iova;
-}
-
-static void jpeg_smmu_translate(struct hisi_jpegenc *j)
-{
-	u64 ttbr = j->mmu.ttbr;
-	u64 err = j->mmu.err_dma;
-	u32 scr, fama0, fama1, msb;
-	int i;
-
-	/* vendor do_cfg_smmu() non-bypass path */
-	scr = readl(j->smmu + 0x00);
-	scr &= ~BIT(0);
-	scr &= ~(0xf << 16);
-	scr |= (5 << 16);
-	scr &= ~(0x3f << 20);
-	scr |= (0x1d << 20);
-	writel(scr, j->smmu + 0x00);
-
-	writel(0xff, j->smmu + 0x1c);	/* INTCLR_NS */
-	writel(0x00, j->smmu + 0x10);	/* INTMASK_NS */
-
-	writel(lower_32_bits(ttbr), j->smmu + 0x204);
-	writel(readl(j->smmu + 0x20c) | BIT(0), j->smmu + 0x20c);
-
-	fama1 = readl(j->smmu + 0x224);
-	fama1 = (fama1 & ~0x7f) | (upper_32_bits(ttbr) & 0x7f);
-	writel(fama1, j->smmu + 0x224);
-
-	fama0 = readl(j->smmu + 0x220);
-	fama0 |= BIT(7);		/* fama_chn_sel_ns */
-	writel(fama0, j->smmu + 0x220);
-
-	writel(lower_32_bits(err), j->smmu + 0x304);
-	writel(lower_32_bits(err), j->smmu + 0x308);
-	msb = readl(j->smmu + 0x300);
-	msb &= ~(0x7f | (0x7f << 16));
-	msb |= ((upper_32_bits(err) & 0x7f) |
-		((upper_32_bits(err) & 0x7f) << 16));
-	writel(msb, j->smmu + 0x300);
-
-	/* stream 0/4/5: translation, not bypass */
-	for (i = 0; i < 3; i++) {
-		u32 id = (i == 0) ? 0 : (i == 1) ? 4 : 5;
-
-		writel(readl(j->smmu + 0x20 + id * 4) & ~BIT(0),
-		       j->smmu + 0x20 + id * 4);
-	}
-}
-
-static u32 frame_hash(const u8 *out, u32 byte_cnt)
-{
-	u32 h = 2166136261u;
-	u32 n = min_t(u32, byte_cnt, 4096);
-	u32 i;
-
-	for (i = 0; i < n; i++)
-		h = (h ^ out[JPGENC_HEAD_SIZE + i]) * 16777619u;
-	return h;
-}
-
-static u32 run_frame(struct hisi_jpegenc *j, u8 *y, u8 *uv,
-		     dma_addr_t y_dma, dma_addr_t uv_dma,
-		     u8 *out, dma_addr_t out_dma, u32 width, u32 height,
-		     bool flat, u32 *byte_cnt)
-{
-	u32 y_size = width * height;
-	u32 stride = (width >> 4) << 4;
-	u32 i, bc = 0;
-
-	/* stale bytes at +640 would make an output-offset change look like a hit */
-	memset(out + JPGENC_HEAD_SIZE, 0, 4096);
-	if (flat)
-		memset(y, 0x80, y_size);
-	else {
-		for (i = 0; i < y_size; i++)
-			y[i] = (u8)((i % width) + (i / width));
-	}
-	memset(uv, 0x80, y_size / 2);
-
-	/* the vendor re-arms the CVDR on every frame, not just at power-on */
-	cvdr_config(j, out_dma, JPGENC_OUT_SIZE, width, height);
-	cvdr_rd_config(j);
-
-	jw(j, JPGENC_PIC_FORMAT, 1);
-	jw(j, JPGENC_INPUT_SWAP, 0);
-	jw(j, JPGENC_HRIGHT1, (width - 1) & 0x1fff);
-	jw(j, JPGENC_VBOTTOM, (height - 1) & 0x1fff);
-	jw(j, JPGENC_HRIGHT2, 0);
-	jw(j, JPGENC_TQ_Y, 0);
-	jw(j, JPGENC_TQ_U, 1);
-	jw(j, JPGENC_TQ_V, 1);
-	jw(j, JPGENC_Y_ADDR, (u32)(y_dma >> 4));
-	jw(j, JPGENC_UV_ADDR, (u32)(uv_dma >> 4));
-	jw(j, JPGENC_STRIDE, (stride >> 4) << 4);
-	jw(j, JPGENC_PREREAD, 4);
-	/*
-	 * huawei,irq-merge = 1: ENCODE_DONE is merged into subctrl 0x118 bit1.
-	 * The mask is 0x114 (0x1d = enable) and the clear is 0x110 = bit1.
-	 * Without clearing the merged interrupt the JPGENC only encodes the
-	 * first frame after power-on; later frames read a stale byte count.
-	 */
-	writel(0x1d, j->subctrl + 0x114);
-	writel(0x2, j->subctrl + 0x110);
-	jw(j, JPGENC_STATUS_ICR, 0x30);
-	jw(j, JPGENC_ERROR_ICR, 0xff);
-	jw(j, JPGENC_ENCODE, 1);
-	jw(j, JPGENC_INIT, 1);
-
-	for (i = 0; i < 40; i++) {
-		if (readl(j->subctrl + 0x118) & 0x2)
-			break;
-		if (jr(j, JPGENC_STATUS_RIS) & BIT(4))
-			break;
-		usleep_range(100, 200);
-	}
-	bc = jr(j, JPGENC_BYTE_CNT);
-	writel(0x2, j->subctrl + 0x110);
-	jw(j, JPGENC_STATUS_ICR, 0x30);
-	jw(j, JPGENC_ERROR_ICR, 0xff);
-	*byte_cnt = bc;
-	return frame_hash(out, bc);
-}
-
-static bool sweep_skip(u32 reg)
-{
-	switch (reg) {
-	case 0x04:	/* encode */
-	case 0x08:	/* init */
-	case 0x3c:	/* table data */
-	case 0x40:	/* table id */
-	case 0x44:
-	case 0x48:
-	case 0x4c:
-	case 0x50:	/* table lengths */
-	case 0x6c:
-	case 0x70:
-	case 0x74:
-	case 0x78:
-	case 0x7c:
-	case 0x80:
-	case 0x84:
-	case 0x88:
-	case 0x8c:	/* interrupt/status */
-	case 0x94:
-	case 0x98:
-	case 0x9c:	/* input addresses/stride */
-	case 0xfc:	/* state */
-	case 0x108:	/* byte count */
-	case 0x130:	/* force clock on */
-		return true;
-	}
-	return false;
-}
-
-static const u32 pair_regs[] = {
-	0x00, 0x0c, 0x14, 0x18, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38,
-	0x60, 0x64, 0x90, 0x100, 0x104, 0x10c, 0x120, 0x124, 0x128, 0x12c,
-};
-
-static void sweep_probe(struct hisi_jpegenc *j, u32 reg, u32 old, u32 val,
-			u32 b1, u32 b2, u32 h1, u32 h2)
-{
-	dev_warn(j->dev,
-		 "SWEEP HIT reg %#04x %#x -> %#x: grad %u/%08x flat %u/%08x\n",
-		 reg, old, val, b1, h1, b2, h2);
-}
-
-static int sweep_run(struct hisi_jpegenc *j, u32 width, u32 height)
-{
-	u32 y_size = width * height;
-	u32 uv_size = y_size / 2;
-	u8 *yuv, *out;
-	dma_addr_t yuv_dma, out_dma;
-	u32 b0, b1, h0, h1;
-	u32 reg, bit, a, b;
-	u32 hits = 0, runs = 0;
-	int ret;
-
-	yuv = alloc_pages_exact(y_size + uv_size, GFP_KERNEL | __GFP_ZERO);
-	out = alloc_pages_exact(JPGENC_OUT_SIZE, GFP_KERNEL | __GFP_ZERO);
-	if (!yuv || !out) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	yuv_dma = virt_to_phys(yuv);
-	out_dma = virt_to_phys(out);
-
-	dma_addr_t yuv_phys = yuv_dma, out_phys = out_dma;
-
-	if (use_smmu) {
-		u64 yi, oi;
-
-		ret = jpeg_mmu_init(j);
-		if (ret)
-			goto out;
-		yi = jpeg_mmu_map(j, yuv_phys, y_size + uv_size);
-		oi = jpeg_mmu_map(j, out_phys, JPGENC_OUT_SIZE);
-		if (!yi || !oi) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		yuv_dma = yi;
-		out_dma = oi;
-		jpeg_smmu_translate(j);
-	} else {
-		smmu_bypass(j);
-	}
-	cvdr_config(j, out_dma, JPGENC_OUT_SIZE, width, height);
-	cvdr_rd_config(j);
-	hw_init(j);
-
-	/* the first frame after power-on is a warm-up: discard it */
-	run_frame(j, yuv, yuv + y_size, yuv_dma, yuv_dma + y_size,
-		  out, out_dma, width, height, false, &b0);
-
-	/* baseline: the input path is still broken, so these should match */
-	h0 = run_frame(j, yuv, yuv + y_size, yuv_dma, yuv_dma + y_size,
-		       out, out_dma, width, height, false, &b0);
-	h1 = run_frame(j, yuv, yuv + y_size, yuv_dma, yuv_dma + y_size,
-		       out, out_dma, width, height, true, &b1);
-	dev_info(j->dev, "sweep baseline: grad %u/%08x flat %u/%08x%s\n",
-		 b0, h0, b1, h1, (h0 != h1 || b0 != b1) ? " (already differs!)" : "");
-
-	if (sweep & 1) {
-		for (reg = 0; reg <= 0x130; reg += 4) {
-			u32 save = jr(j, reg);
-
-			if (sweep_skip(reg))
-				continue;
-			for (bit = 0; bit < 32; bit++) {
-				u32 val = save ^ BIT(bit);
-				u32 gb, fb, gh, fh;
-
-				jw(j, reg, val);
-				gh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, false, &gb);
-				fh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, true, &fb);
-				runs += 2;
-				if (gh != fh || gb != fb) {
-					sweep_probe(j, reg, save, val,
-						    gb, fb, gh, fh);
-					hits++;
-				}
-			}
-			jw(j, reg, save);
-		}
-	}
-
-	if (sweep & 2) {
-		hw_init(j);
-		for (reg = 0; reg < ARRAY_SIZE(pair_regs); reg++) {
-			u32 save = jr(j, pair_regs[reg]);
-
-			for (a = 0; a < 32; a++) {
-				for (b = a + 1; b < 32; b++) {
-					u32 val = save ^ BIT(a) ^ BIT(b);
-					u32 gb, fb, gh, fh;
-
-					jw(j, pair_regs[reg], val);
-					gh = run_frame(j, yuv, yuv + y_size,
-						       yuv_dma, yuv_dma + y_size,
-						       out, out_dma, width, height,
-						       false, &gb);
-					fh = run_frame(j, yuv, yuv + y_size,
-						       yuv_dma, yuv_dma + y_size,
-						       out, out_dma, width, height,
-						       true, &fb);
-					runs += 2;
-					if (gh != fh || gb != fb) {
-						sweep_probe(j, pair_regs[reg],
-							    save, val, gb, fb,
-							    gh, fh);
-						hits++;
-					}
-				}
-			}
-			jw(j, pair_regs[reg], save);
-		}
-	}
-
-	if (sweep & 4) {
-		static const u32 value_regs[] = {
-			0x00, 0x0c, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c,
-			0x30, 0x34, 0x38, 0x60, 0x64, 0x90, 0x100, 0x104,
-			0x10c, 0x120, 0x124, 0x128, 0x12c,
-		};
-		u32 ri;
-
-		hw_init(j);
-		for (ri = 0; ri < ARRAY_SIZE(value_regs); ri++) {
-			u32 r = value_regs[ri];
-			u32 save = jr(j, r);
-			u32 v;
-
-			if (sweep_reg != 0xffffffff && r != sweep_reg)
-				continue;
-			dev_info(j->dev, "value sweep reg %#04x (save %#x)\n",
-				 r, save);
-			for (v = 0; v <= sweep_max; v++) {
-				u32 gb, fb, gh, fh;
-
-				jw(j, r, v);
-				gh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, false, &gb);
-				fh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, true, &fb);
-				runs += 2;
-				if (gh != fh || gb != fb) {
-					sweep_probe(j, r, save, v, gb, fb,
-						    gh, fh);
-					hits++;
-				}
-			}
-			jw(j, r, save);
-			dev_info(j->dev, "value sweep reg %#04x done\n", r);
-		}
-	}
-
-	if (sweep & 8) {
-		u32 r;
-
-		if (cvdr_end > 0x1ffc)
-			cvdr_end = 0x1ffc;
-		cvdr_start &= ~3u;
-		hw_init(j);
-		dev_info(j->dev, "cvdr sweep %#x-%#x\n", cvdr_start, cvdr_end);
-		for (r = cvdr_start; r <= cvdr_end; r += 4) {
-			u32 save = readl(j->cvdr + r);
-			u32 bit;
-
-			for (bit = 0; bit < 32; bit++) {
-				u32 val = save ^ BIT(bit);
-				u32 gb, fb, gh, fh;
-
-				writel(val, j->cvdr + r);
-				gh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, false, &gb);
-				fh = run_frame(j, yuv, yuv + y_size, yuv_dma,
-					       yuv_dma + y_size, out, out_dma,
-					       width, height, true, &fb);
-				runs += 2;
-				if (gh != fh || gb != fb) {
-					sweep_probe(j, r, save, val, gb, fb,
-						    gh, fh);
-					hits++;
-				}
-			}
-			writel(save, j->cvdr + r);
-		}
-		dev_info(j->dev, "cvdr sweep %#x-%#x done\n",
-			 cvdr_start, cvdr_end);
-	}
-
-	dev_info(j->dev, "sweep done: %u frames, %u hits\n", runs, hits);
-	ret = 0;
-out:
-	if (out)
-		free_pages_exact(out, JPGENC_OUT_SIZE);
-	if (yuv)
-		free_pages_exact(yuv, y_size + uv_size);
-	return ret;
-}
-
-static int encode_test(struct hisi_jpegenc *j, u32 width, u32 height)
-{
-	u32 y_size = width * height;
-	u32 uv_size = y_size / 2;
-	u8 *yuv, *out;
-	dma_addr_t yuv_dma, out_dma;
-	u32 bc = 0, h;
-	int ret;
-
-	yuv = alloc_pages_exact(y_size + uv_size, GFP_KERNEL | __GFP_ZERO);
-	out = alloc_pages_exact(JPGENC_OUT_SIZE, GFP_KERNEL | __GFP_ZERO);
-	if (!yuv || !out) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	yuv_dma = virt_to_phys(yuv);
-	out_dma = virt_to_phys(out);
-	memset(out, 0, JPGENC_OUT_SIZE);
-
-	dma_addr_t yuv_phys = yuv_dma, out_phys = out_dma;
-
-	if (use_smmu) {
-		u64 yi, oi;
-
-		ret = jpeg_mmu_init(j);
-		if (ret)
-			goto out;
-		yi = jpeg_mmu_map(j, yuv_phys, y_size + uv_size);
-		oi = jpeg_mmu_map(j, out_phys, JPGENC_OUT_SIZE);
-		if (!yi || !oi) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		yuv_dma = yi;
-		out_dma = oi;
-		jpeg_smmu_translate(j);
-	} else {
-		smmu_bypass(j);
-	}
-	cvdr_config(j, out_dma, JPGENC_OUT_SIZE, width, height);
-	cvdr_rd_config(j);
-	hw_init(j);
-
-	if (seq) {
-		static const bool pat[] = { 0, 0, 1, 1, 0, 0 };
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(pat); i++) {
-			h = run_frame(j, yuv, yuv + y_size, yuv_dma,
-				      yuv_dma + y_size, out, out_dma,
-				      width, height, pat[i], &bc);
-			dev_info(j->dev,
-				 "seq %u flat=%u bytecnt %u hash %08x\n",
-				 i, pat[i], bc, h);
-		}
-	} else {
-		h = run_frame(j, yuv, yuv + y_size, yuv_dma,
-			      yuv_dma + y_size, out, out_dma, width, height,
-			      flat, &bc);
-	}
-	dev_info(j->dev,
-		 "encode done: bytecnt %u hash %08x status %#x error %#x first %02x %02x %02x %02x\n",
-		 bc, h, jr(j, JPGENC_STATUS_RIS), jr(j, JPGENC_ERROR_RIS),
-		 out[JPGENC_HEAD_SIZE], out[JPGENC_HEAD_SIZE + 1],
-		 out[JPGENC_HEAD_SIZE + 2], out[JPGENC_HEAD_SIZE + 3]);
-
-	if (bc) {
-		j->out = out;
-		j->out_dma = out_phys;
-		j->out_size = JPGENC_OUT_SIZE;
-		j->byte_cnt = bc;
-		j->have_image = true;
-		out = NULL;
-		ret = 0;
-	} else {
-		ret = -EIO;
-	}
-
-out:
-	if (out)
-		free_pages_exact(out, JPGENC_OUT_SIZE);
-	if (yuv)
-		free_pages_exact(yuv, y_size + uv_size);
-	return ret;
-}
-
-static int hisi_jpegenc_power_on(struct hisi_jpegenc *j)
-{
-	u32 clk_ctl_offset = 0;
-	u32 before, after;
-	int ret;
-
-	of_property_read_u32(j->dev->of_node, "huawei,clk_ctl_offset",
-			     &clk_ctl_offset);
 
 	ret = regulator_enable(j->media_supply);
 	if (ret)
-		return dev_err_probe(j->dev, ret, "media supply\n");
-
-	ret = clk_set_rate(j->clk_func, 600000000);
-	if (ret)
-		dev_warn(j->dev, "clk_jpg_func 600 MHz failed: %d\n", ret);
+		return ret;
 	ret = clk_prepare_enable(j->clk_func);
 	if (ret)
 		goto err_media;
-
+	clk_set_rate(j->clk_func, 600000000);
 	ret = regulator_enable(j->srt_supply);
 	if (ret)
 		goto err_clk;
-
 	if (j->aclk)
 		clk_prepare_enable(j->aclk);
 	if (j->pclk)
 		clk_prepare_enable(j->pclk);
 
-	/*
-	 * The vendor IPP core (drivers/hisi/ipp/v250/ipp_core.c,
-	 * ipp_cfg_qos_reg) programs the JPEG CVDR RT AXI read/write flux
-	 * control here.  Without it the JPGENC register file works but the
-	 * CVDR read side never feeds the encoder.
-	 */
 	writel(0x00000000, j->subctrl + 0x80);
 	writel(0x08000105, j->subctrl + 0x84);
 	writel(0x00000000, j->subctrl + 0x88);
 	writel(0x08000085, j->subctrl + 0x8c);
-	/* SRT port 25 read/write flux (same layout as the RT pair above) */
 	writel(0x00000000, j->subctrl + 0x90);
 	writel(0x08000105, j->subctrl + 0x94);
 	writel(0x00000000, j->subctrl + 0x98);
 	writel(0x08000085, j->subctrl + 0x9c);
 
-	before = readl(j->subctrl + clk_ctl_offset);
-	writel(before | BIT(0), j->subctrl + clk_ctl_offset);
-	after = readl(j->subctrl + clk_ctl_offset);
-	dev_info(j->dev, "subctrl+%#x: %#x -> %#x (clk %lu Hz)\n",
-		 clk_ctl_offset, before, after, clk_get_rate(j->clk_func));
-
+	writel(readl(j->subctrl + 0x100) | BIT(0), j->subctrl + 0x100);
 	jw(j, JPGENC_FORCE_CLK_ON, 1);
-	before = jr(j, JPGENC_RESTART);
-	jw(j, JPGENC_RESTART, 0x5678);
-	after = jr(j, JPGENC_RESTART);
-	dev_info(j->dev, "JPGENC scratch %#x -> %#x, state %#x bytecnt %#x\n",
-		 before, after, jr(j, 0xfc), jr(j, JPGENC_BYTE_CNT));
 
+	hjpeg_smmu_setup(j);
+	hjpeg_hw_init(j);
 	j->powered = true;
-	return (after & 0xffff) == 0x5678 ? 0 : -EIO;
+	return 0;
 
 err_clk:
 	clk_disable_unprepare(j->clk_func);
@@ -915,7 +468,7 @@ err_media:
 	return ret;
 }
 
-static void hisi_jpegenc_power_off(struct hisi_jpegenc *j)
+static void hjpeg_power_off(struct hjpeg_dev *j)
 {
 	if (!j->powered)
 		return;
@@ -930,41 +483,609 @@ static void hisi_jpegenc_power_off(struct hisi_jpegenc *j)
 	j->powered = false;
 }
 
-static int hisi_jpegenc_raw_show(struct seq_file *m, void *unused)
+/* Build standard JFIF + DQT + SOF0 + DHT + SOS header */
+static size_t hjpeg_write_header(struct hjpeg_dev *j, u8 *dst, u32 width, u32 height)
 {
-	struct hisi_jpegenc *j = m->private;
-	u32 i;
+	u8 *p = dst;
+	u16 len;
 
-	if (!j->have_image) {
-		seq_puts(m, "no image\n");
-		return 0;
+	/* SOI */
+	*p++ = 0xff; *p++ = 0xd8;
+
+	/* DQT 0 (Luma) */
+	*p++ = 0xff; *p++ = 0xdb; *p++ = 0x00; *p++ = 67;
+	*p++ = 0x00;
+	memcpy(p, j->cur_q_luma, 64); p += 64;
+
+	/* DQT 1 (Chroma) */
+	*p++ = 0xff; *p++ = 0xdb; *p++ = 0x00; *p++ = 67;
+	*p++ = 0x01;
+	memcpy(p, j->cur_q_chroma, 64); p += 64;
+
+	/* SOF0 (Baseline DCT, YUV 4:2:0) */
+	*p++ = 0xff; *p++ = 0xc0; *p++ = 0x00; *p++ = 17;
+	*p++ = 8;
+	*p++ = (height >> 8) & 0xff; *p++ = height & 0xff;
+	*p++ = (width >> 8) & 0xff;  *p++ = width & 0xff;
+	*p++ = 3;
+	*p++ = 1; *p++ = 0x22; *p++ = 0; /* Y: 2x2, q0 */
+	*p++ = 2; *p++ = 0x11; *p++ = 1; /* Cb: 1x1, q1 */
+	*p++ = 3; *p++ = 0x11; *p++ = 1; /* Cr: 1x1, q1 */
+
+	/* DHT DC0 */
+	len = 3 + 16 + ARRAY_SIZE(luma_dc_value);
+	*p++ = 0xff; *p++ = 0xc4; *p++ = len >> 8; *p++ = len & 0xff;
+	*p++ = 0x00;
+	memcpy(p, luma_dc_bits, 16); p += 16;
+	memcpy(p, luma_dc_value, ARRAY_SIZE(luma_dc_value)); p += ARRAY_SIZE(luma_dc_value);
+
+	/* DHT AC0 */
+	len = 3 + 16 + ARRAY_SIZE(luma_ac_value);
+	*p++ = 0xff; *p++ = 0xc4; *p++ = len >> 8; *p++ = len & 0xff;
+	*p++ = 0x10;
+	memcpy(p, luma_ac_bits, 16); p += 16;
+	memcpy(p, luma_ac_value, ARRAY_SIZE(luma_ac_value)); p += ARRAY_SIZE(luma_ac_value);
+
+	/* DHT DC1 */
+	len = 3 + 16 + ARRAY_SIZE(chroma_dc_value);
+	*p++ = 0xff; *p++ = 0xc4; *p++ = len >> 8; *p++ = len & 0xff;
+	*p++ = 0x01;
+	memcpy(p, chroma_dc_bits, 16); p += 16;
+	memcpy(p, chroma_dc_value, ARRAY_SIZE(chroma_dc_value)); p += ARRAY_SIZE(chroma_dc_value);
+
+	/* DHT AC1 */
+	len = 3 + 16 + ARRAY_SIZE(chroma_ac_value);
+	*p++ = 0xff; *p++ = 0xc4; *p++ = len >> 8; *p++ = len & 0xff;
+	*p++ = 0x11;
+	memcpy(p, chroma_ac_bits, 16); p += 16;
+	memcpy(p, chroma_ac_value, ARRAY_SIZE(chroma_ac_value)); p += ARRAY_SIZE(chroma_ac_value);
+
+	/* SOS */
+	*p++ = 0xff; *p++ = 0xda; *p++ = 0x00; *p++ = 12;
+	*p++ = 3;
+	*p++ = 1; *p++ = 0x00;
+	*p++ = 2; *p++ = 0x11;
+	*p++ = 3; *p++ = 0x11;
+	*p++ = 0; *p++ = 63; *p++ = 0;
+
+	return p - dst;
+}
+
+static void hjpeg_device_run(void *priv)
+{
+	struct hjpeg_ctx *ctx = priv;
+	struct hjpeg_dev *j = ctx->dev;
+	struct vb2_v4l2_buffer *src_vb, *dst_vb;
+	struct hjpeg_vb2_buf *sbuf, *dbuf;
+	struct sg_table *src_sgt, *dst_sgt;
+	u8 *dst_va;
+	u32 width = ctx->width;
+	u32 height = ctx->height;
+	u32 stride = ctx->y_stride;
+	u32 y_size = stride * height;
+	u32 last_page, start, cfg, line, ifcfg, rd_cfg;
+	u32 bc = 0, i;
+	size_t hdr_len, dst_cap;
+	u64 y_iova, uv_iova, out_iova;
+	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
+
+	mutex_lock(&j->hw_lock);
+
+	src_vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	dst_vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (!src_vb || !dst_vb)
+		goto out_unlock;
+
+	sbuf = vb_to_hjpeg(&src_vb->vb2_buf);
+	dbuf = vb_to_hjpeg(&dst_vb->vb2_buf);
+	src_sgt = vb2_dma_sg_plane_desc(&src_vb->vb2_buf, 0);
+	dst_sgt = vb2_dma_sg_plane_desc(&dst_vb->vb2_buf, 0);
+	dst_va = vb2_plane_vaddr(&dst_vb->vb2_buf, 0);
+	dst_cap = vb2_plane_size(&dst_vb->vb2_buf, 0);
+	if (!sbuf->iova || !dbuf->iova || !src_sgt || !dst_sgt || !dst_va)
+		goto out_done;
+
+	if (hjpeg_power_on(j)) {
+		dev_err(j->dev, "power_on failed\n");
+		goto out_done;
 	}
-	for (i = 0; i < j->byte_cnt; i++)
-		seq_printf(m, "%02x", j->out[JPGENC_HEAD_SIZE + i]);
-	seq_putc(m, '\n');
+
+	dma_sync_sgtable_for_device(j->dev, src_sgt, DMA_TO_DEVICE);
+	dma_sync_sgtable_for_device(j->dev, dst_sgt, DMA_FROM_DEVICE);
+	hjpeg_load_qtables(j, ctx->quality);
+
+	y_iova = sbuf->iova;
+	uv_iova = y_iova + y_size;
+	out_iova = dbuf->iova;
+
+	/* Arm CVDR write port 25 (update group); prefetch_bypass=0 for SMMU */
+	last_page = (out_iova + dbuf->mapped_size) >> 15;
+	start = (out_iova + JPGENC_HEAD_RESERVE) >> 4;
+	cfg = (PIX_FMT_D64 & 0x1f) | BIT(5) | ((last_page & 0x7ffff) << 13);
+	writel(cfg, j->cvdr + CVDR_VP_WR_CFG_25);
+	writel((start & 0x3fffffff) << 2, j->cvdr + CVDR_VP_WR_AXI_FS_25);
+	line = 0x3f | (0xf << 11) | (0x3fff << 15);
+	writel(line, j->cvdr + CVDR_VP_WR_AXI_LINE_25);
+	ifcfg = readl(j->cvdr + CVDR_VP_WR_IF_CFG_25);
+	writel(ifcfg & ~BIT(31), j->cvdr + CVDR_VP_WR_IF_CFG_25);
+	writel(0x2222, j->cvdr + CVDR_LIMITER_25);
+
+	rd_cfg = readl(j->cvdr + CVDR_NR_RD_CFG_4);
+	rd_cfg &= ~(0x1f << 5);
+	rd_cfg |= (0x0f << 5) | BIT(17) | BIT(18) | BIT(31);
+	writel(rd_cfg, j->cvdr + CVDR_NR_RD_CFG_4);
+	writel(0x0fffffff, j->cvdr + CVDR_NR_RD_LIMIT_4);
+
+	/* Program JPGENC core */
+	jw(j, JPGENC_PIC_FORMAT, 1); /* YUV420 semi-planar NV12 */
+	jw(j, JPGENC_INPUT_SWAP, 0);
+	jw(j, JPGENC_HRIGHT1, (width - 1) & 0x1fff);
+	jw(j, JPGENC_VBOTTOM, (height - 1) & 0x1fff);
+	jw(j, JPGENC_HRIGHT2, 0);
+	jw(j, JPGENC_TQ_Y, 0);
+	jw(j, JPGENC_TQ_U, 1);
+	jw(j, JPGENC_TQ_V, 1);
+	/* U_JPEGENC_ADDRESS (huawei,iova_update=1): 30-bit (addr >> 4) in [31:2] */
+	jw(j, JPGENC_Y_ADDR, ((u32)(y_iova >> 4)) << 2);
+	jw(j, JPGENC_UV_ADDR, ((u32)(uv_iova >> 4)) << 2);
+	jw(j, JPGENC_STRIDE, (stride >> 4) << 4);
+	jw(j, JPGENC_PREREAD, 4);
+
+	writel(0x1d, j->subctrl + 0x114);
+	writel(0x2, j->subctrl + 0x110);
+	jw(j, JPGENC_STATUS_ICR, 0x30);
+	jw(j, JPGENC_ERROR_ICR, 0xff);
+	jw(j, JPGENC_ENCODE, 1);
+	jw(j, JPGENC_INIT, 1);
+
+	for (i = 0; i < 500; i++) {
+		if ((readl(j->subctrl + 0x118) & 0x2) ||
+		    (jr(j, JPGENC_STATUS_RIS) & BIT(4)))
+			break;
+		usleep_range(100, 200);
+	}
+	bc = jr(j, JPGENC_BYTE_CNT);
+	writel(0x2, j->subctrl + 0x110);
+	jw(j, JPGENC_STATUS_ICR, 0x30);
+	jw(j, JPGENC_ERROR_ICR, 0xff);
+
+	dma_sync_sgtable_for_cpu(j->dev, dst_sgt, DMA_FROM_DEVICE);
+
+	if (bc > 0 && bc + JPGENC_HEAD_RESERVE <= dst_cap) {
+		hdr_len = hjpeg_write_header(j, dst_va, width, height);
+		if (hdr_len <= JPGENC_HEAD_RESERVE) {
+			memmove(dst_va + hdr_len, dst_va + JPGENC_HEAD_RESERVE, bc);
+			vb2_set_plane_payload(&dst_vb->vb2_buf, 0, hdr_len + bc);
+			v4l2_m2m_buf_copy_metadata(src_vb, dst_vb, true);
+			dst_vb->field = V4L2_FIELD_NONE;
+			if (ctx->fh.m2m_ctx->is_draining &&
+			    v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) == 0) {
+				static const struct v4l2_event eos_ev = {
+					.type = V4L2_EVENT_EOS,
+				};
+
+				dst_vb->flags |= V4L2_BUF_FLAG_LAST;
+				v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+				v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+			}
+			state = VB2_BUF_STATE_DONE;
+		}
+	} else {
+		dev_warn(j->dev, "encode failed: bc=%u status=%#x err=%#x in=%#llx out=%#llx\n",
+			 bc, jr(j, JPGENC_STATUS_RIS), jr(j, JPGENC_ERROR_RIS),
+			 y_iova, out_iova);
+	}
+
+out_done:
+	v4l2_m2m_buf_done(src_vb, state);
+	v4l2_m2m_buf_done(dst_vb, state);
+out_unlock:
+	v4l2_m2m_job_finish(j->m2m_dev, ctx->fh.m2m_ctx);
+	mutex_unlock(&j->hw_lock);
+}
+
+static const struct v4l2_m2m_ops hjpeg_m2m_ops = {
+	.device_run = hjpeg_device_run,
+};
+
+/* ------------------------------------------------------------------ vb2 */
+
+static int hjpeg_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+			     unsigned int *nplanes, unsigned int sizes[],
+			     struct device *alloc_devs[])
+{
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vq);
+	u32 sz = V4L2_TYPE_IS_OUTPUT(vq->type) ? ctx->in_sizeimage : ctx->out_sizeimage;
+
+	if (*nplanes)
+		return sizes[0] < sz ? -EINVAL : 0;
+	*nplanes = 1;
+	sizes[0] = sz;
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(hisi_jpegenc_raw);
 
-static int hisi_jpegenc_head_show(struct seq_file *m, void *unused)
+static int hjpeg_buf_init(struct vb2_buffer *vb)
 {
-	struct hisi_jpegenc *j = m->private;
-	u32 i;
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct hjpeg_vb2_buf *b = vb_to_hjpeg(vb);
+	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
 
-	if (!j->have_image) {
-		seq_puts(m, "no image\n");
+	if (vb->memory == VB2_MEMORY_DMABUF || !sgt)
 		return 0;
+	return hjpeg_mmu_map_sgt(ctx->dev, sgt, vb2_plane_size(vb, 0),
+				 &b->iova, &b->mapped_size);
+}
+
+static void hjpeg_buf_cleanup(struct vb2_buffer *vb)
+{
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct hjpeg_vb2_buf *b = vb_to_hjpeg(vb);
+
+	if (b->iova) {
+		hjpeg_mmu_unmap_sgt(ctx->dev, b->iova, b->mapped_size);
+		b->iova = 0;
+		b->mapped_size = 0;
 	}
-	for (i = 0; i < 128; i++)
-		seq_printf(m, "%02x", j->out[i]);
-	seq_putc(m, '\n');
+}
+
+static int hjpeg_buf_prepare(struct vb2_buffer *vb)
+{
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	u32 sz = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
+		 ctx->in_sizeimage : ctx->out_sizeimage;
+
+	if (vb2_plane_size(vb, 0) < sz)
+		return -EINVAL;
+	if (vb->memory == VB2_MEMORY_DMABUF) {
+		struct hjpeg_vb2_buf *b = vb_to_hjpeg(vb);
+		struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
+
+		if (!sgt)
+			return -EINVAL;
+		if (!b->iova)
+			return hjpeg_mmu_map_sgt(ctx->dev, sgt,
+						 vb2_plane_size(vb, 0),
+						 &b->iova, &b->mapped_size);
+	}
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(hisi_jpegenc_head);
 
-static int hisi_jpegenc_probe(struct platform_device *pdev)
+static void hjpeg_buf_finish(struct vb2_buffer *vb)
 {
-	struct hisi_jpegenc *j;
+	if (vb->memory == VB2_MEMORY_DMABUF)
+		hjpeg_buf_cleanup(vb);
+}
+
+static void hjpeg_buf_queue(struct vb2_buffer *vb)
+{
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+}
+
+static void hjpeg_stop_streaming(struct vb2_queue *vq)
+{
+	struct hjpeg_ctx *ctx = vb2_get_drv_priv(vq);
+	struct vb2_v4l2_buffer *vbuf;
+
+	for (;;) {
+		vbuf = V4L2_TYPE_IS_OUTPUT(vq->type) ?
+		       v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
+		       v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (!vbuf)
+			break;
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+	}
+}
+
+static const struct vb2_ops hjpeg_qops = {
+	.queue_setup = hjpeg_queue_setup,
+	.buf_init = hjpeg_buf_init,
+	.buf_cleanup = hjpeg_buf_cleanup,
+	.buf_prepare = hjpeg_buf_prepare,
+	.buf_finish = hjpeg_buf_finish,
+	.buf_queue = hjpeg_buf_queue,
+	.stop_streaming = hjpeg_stop_streaming,
+	.wait_prepare = vb2_ops_wait_prepare,
+	.wait_finish = vb2_ops_wait_finish,
+};
+
+static int hjpeg_queue_init(void *priv, struct vb2_queue *src_vq,
+			    struct vb2_queue *dst_vq)
+{
+	struct hjpeg_ctx *ctx = priv;
+	int ret;
+
+	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	src_vq->drv_priv = ctx;
+	src_vq->buf_struct_size = sizeof(struct hjpeg_vb2_buf);
+	src_vq->ops = &hjpeg_qops;
+	src_vq->mem_ops = &vb2_dma_sg_memops;
+	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src_vq->lock = &ctx->dev->vdev_lock;
+	src_vq->dev = ctx->dev->dev;
+
+	ret = vb2_queue_init(src_vq);
+	if (ret)
+		return ret;
+
+	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	dst_vq->drv_priv = ctx;
+	dst_vq->buf_struct_size = sizeof(struct hjpeg_vb2_buf);
+	dst_vq->ops = &hjpeg_qops;
+	dst_vq->mem_ops = &vb2_dma_sg_memops;
+	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst_vq->lock = &ctx->dev->vdev_lock;
+	dst_vq->dev = ctx->dev->dev;
+
+	return vb2_queue_init(dst_vq);
+}
+
+/* ------------------------------------------------------------------ ioctls */
+
+static int hjpeg_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, HJPEG_NAME, sizeof(cap->driver));
+	strscpy(cap->card, "HiSilicon Kirin 990 JPGENC", sizeof(cap->card));
+	strscpy(cap->bus_info, "platform:" HJPEG_NAME, sizeof(cap->bus_info));
+	return 0;
+}
+
+static int hjpeg_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_PIX_FMT_NV12;
+	return 0;
+}
+
+static int hjpeg_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_PIX_FMT_JPEG;
+	f->flags = V4L2_FMT_FLAG_COMPRESSED;
+	return 0;
+}
+
+static int hjpeg_enum_framesizes(struct file *file, void *priv,
+				 struct v4l2_frmsizeenum *fsize)
+{
+	if (fsize->index)
+		return -EINVAL;
+	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
+	    fsize->pixel_format != V4L2_PIX_FMT_JPEG)
+		return -EINVAL;
+	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fsize->stepwise.min_width = HJPEG_MIN_W;
+	fsize->stepwise.max_width = HJPEG_MAX_W;
+	fsize->stepwise.step_width = 16;
+	fsize->stepwise.min_height = HJPEG_MIN_H;
+	fsize->stepwise.max_height = HJPEG_MAX_H;
+	fsize->stepwise.step_height = 2;
+	return 0;
+}
+
+static int hjpeg_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct hjpeg_ctx *ctx = file_to_ctx(file);
+	struct v4l2_pix_format *pix = &f->fmt.pix;
+
+	pix->width = ctx->width;
+	pix->height = ctx->height;
+	pix->field = V4L2_FIELD_NONE;
+	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix->pixelformat = V4L2_PIX_FMT_NV12;
+		pix->bytesperline = ctx->y_stride;
+		pix->sizeimage = ctx->in_sizeimage;
+	} else {
+		pix->pixelformat = V4L2_PIX_FMT_JPEG;
+		pix->bytesperline = 0;
+		pix->sizeimage = ctx->out_sizeimage;
+	}
+	return 0;
+}
+
+static int hjpeg_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct v4l2_pix_format *pix = &f->fmt.pix;
+	u32 w = ALIGN(clamp_t(u32, pix->width, HJPEG_MIN_W, HJPEG_MAX_W), 16);
+	u32 h = ALIGN(clamp_t(u32, pix->height, HJPEG_MIN_H, HJPEG_MAX_H), 2);
+
+	pix->width = w;
+	pix->height = h;
+	pix->field = V4L2_FIELD_NONE;
+	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix->pixelformat = V4L2_PIX_FMT_NV12;
+		pix->bytesperline = w;
+		pix->sizeimage = w * h * 3 / 2;
+	} else {
+		pix->pixelformat = V4L2_PIX_FMT_JPEG;
+		pix->bytesperline = 0;
+		pix->sizeimage = clamp_t(u32, w * h, 256 * 1024, 8 * 1024 * 1024);
+	}
+	return 0;
+}
+
+static int hjpeg_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct hjpeg_ctx *ctx = file_to_ctx(file);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+	int ret;
+
+	if (vb2_is_busy(vq))
+		return -EBUSY;
+
+	ret = hjpeg_try_fmt(file, priv, f);
+	if (ret)
+		return ret;
+
+	ctx->width = f->fmt.pix.width;
+	ctx->height = f->fmt.pix.height;
+	ctx->y_stride = ctx->width;
+	ctx->in_sizeimage = ctx->y_stride * ctx->height * 3 / 2;
+	ctx->out_sizeimage = clamp_t(u32, ctx->width * ctx->height,
+				     256 * 1024, 8 * 1024 * 1024);
+	return 0;
+}
+
+static int hjpeg_subscribe_event(struct v4l2_fh *fh,
+				 const struct v4l2_event_subscription *sub)
+{
+	switch (sub->type) {
+	case V4L2_EVENT_EOS:
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
+	case V4L2_EVENT_CTRL:
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int hjpeg_encoder_cmd(struct file *file, void *fh,
+			     struct v4l2_encoder_cmd *ec)
+{
+	struct hjpeg_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, fh, ec);
+	if (ret)
+		return ret;
+
+	if (ec->cmd == V4L2_ENC_CMD_STOP &&
+	    v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
+		static const struct v4l2_event eos_ev = { .type = V4L2_EVENT_EOS };
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+	}
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops hjpeg_ioctl_ops = {
+	.vidioc_querycap = hjpeg_querycap,
+	.vidioc_enum_fmt_vid_out = hjpeg_enum_fmt_out,
+	.vidioc_enum_fmt_vid_cap = hjpeg_enum_fmt_cap,
+	.vidioc_enum_framesizes = hjpeg_enum_framesizes,
+	.vidioc_g_fmt_vid_out = hjpeg_g_fmt,
+	.vidioc_g_fmt_vid_cap = hjpeg_g_fmt,
+	.vidioc_try_fmt_vid_out = hjpeg_try_fmt,
+	.vidioc_try_fmt_vid_cap = hjpeg_try_fmt,
+	.vidioc_s_fmt_vid_out = hjpeg_s_fmt,
+	.vidioc_s_fmt_vid_cap = hjpeg_s_fmt,
+	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
+	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+	.vidioc_encoder_cmd = hjpeg_encoder_cmd,
+	.vidioc_subscribe_event = hjpeg_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+};
+
+/* ------------------------------------------------------------------ ctrls */
+
+static int hjpeg_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct hjpeg_ctx *ctx = container_of(ctrl->handler, struct hjpeg_ctx, ctrl_hdl);
+
+	if (ctrl->id == V4L2_CID_JPEG_COMPRESSION_QUALITY)
+		ctx->quality = ctrl->val;
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops hjpeg_ctrl_ops = {
+	.s_ctrl = hjpeg_s_ctrl,
+};
+
+/* ------------------------------------------------------------------ fops */
+
+static int hjpeg_open(struct file *file)
+{
+	struct hjpeg_dev *j = video_drvdata(file);
+	struct hjpeg_ctx *ctx;
+	int ret;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	v4l2_fh_init(&ctx->fh, video_devdata(file));
+	file->private_data = &ctx->fh;
+	ctx->dev = j;
+	ctx->width = HJPEG_DEFAULT_W;
+	ctx->height = HJPEG_DEFAULT_H;
+	ctx->y_stride = ctx->width;
+	ctx->in_sizeimage = ctx->y_stride * ctx->height * 3 / 2;
+	ctx->out_sizeimage = clamp_t(u32, ctx->width * ctx->height,
+				     256 * 1024, 8 * 1024 * 1024);
+	ctx->quality = 85;
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 1);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &hjpeg_ctrl_ops,
+			  V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 85);
+	if (ctx->ctrl_hdl.error) {
+		ret = ctx->ctrl_hdl.error;
+		goto err_ctrl;
+	}
+	ctx->fh.ctrl_handler = &ctx->ctrl_hdl;
+
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(j->m2m_dev, ctx, hjpeg_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		goto err_ctrl;
+	}
+
+	mutex_lock(&j->hw_lock);
+	j->open_cnt++;
+	mutex_unlock(&j->hw_lock);
+
+	v4l2_fh_add(&ctx->fh, file);
+	return 0;
+
+err_ctrl:
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+	return ret;
+}
+
+static int hjpeg_release(struct file *file)
+{
+	struct hjpeg_ctx *ctx = file_to_ctx(file);
+	struct hjpeg_dev *j = ctx->dev;
+
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	v4l2_fh_del(&ctx->fh, file);
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+
+	mutex_lock(&j->hw_lock);
+	if (j->open_cnt > 0 && --j->open_cnt == 0)
+		hjpeg_power_off(j);
+	mutex_unlock(&j->hw_lock);
+	return 0;
+}
+
+static const struct v4l2_file_operations hjpeg_fops = {
+	.owner = THIS_MODULE,
+	.open = hjpeg_open,
+	.release = hjpeg_release,
+	.poll = v4l2_m2m_fop_poll,
+	.unlocked_ioctl = video_ioctl2,
+	.mmap = v4l2_m2m_fop_mmap,
+};
+
+/* ------------------------------------------------------------------ probe */
+
+static int hjpeg_probe(struct platform_device *pdev)
+{
+	struct hjpeg_dev *j;
 	u32 base[2];
 	int ret;
 
@@ -972,6 +1093,12 @@ static int hisi_jpegenc_probe(struct platform_device *pdev)
 	if (!j)
 		return -ENOMEM;
 	j->dev = &pdev->dev;
+	mutex_init(&j->vdev_lock);
+	mutex_init(&j->hw_lock);
+
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(40));
+	if (ret)
+		return ret;
 
 	j->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(j->regs))
@@ -981,27 +1108,21 @@ static int hisi_jpegenc_probe(struct platform_device *pdev)
 				       base, 2))
 		return -EINVAL;
 	j->subctrl = devm_ioremap(&pdev->dev, base[0], base[1]);
-	if (!j->subctrl)
-		return -ENOMEM;
-
 	j->cvdr = devm_ioremap(&pdev->dev, 0xe8006000, 0x2000);
 	j->smmu = devm_ioremap(&pdev->dev, 0xe8020000, 0x20000);
-	if (!j->cvdr || !j->smmu)
+	if (!j->subctrl || !j->cvdr || !j->smmu)
 		return -ENOMEM;
 
 	j->media_supply = devm_regulator_get(&pdev->dev, "hjpeg-media");
 	if (IS_ERR(j->media_supply))
-		return dev_err_probe(&pdev->dev, PTR_ERR(j->media_supply),
-				     "hjpeg-media supply\n");
+		return dev_err_probe(&pdev->dev, PTR_ERR(j->media_supply), "hjpeg-media\n");
 	j->srt_supply = devm_regulator_get(&pdev->dev, "hjpeg-srt");
 	if (IS_ERR(j->srt_supply))
-		return dev_err_probe(&pdev->dev, PTR_ERR(j->srt_supply),
-				     "hjpeg-srt supply\n");
+		return dev_err_probe(&pdev->dev, PTR_ERR(j->srt_supply), "hjpeg-srt\n");
 
 	j->clk_func = devm_clk_get(&pdev->dev, "clk_jpg_func");
 	if (IS_ERR(j->clk_func))
-		return dev_err_probe(&pdev->dev, PTR_ERR(j->clk_func),
-				     "clk_jpg_func\n");
+		return dev_err_probe(&pdev->dev, PTR_ERR(j->clk_func), "clk_jpg_func\n");
 	j->aclk = devm_clk_get_optional(&pdev->dev, "aclk_jpg");
 	if (IS_ERR(j->aclk))
 		return PTR_ERR(j->aclk);
@@ -1009,53 +1130,75 @@ static int hisi_jpegenc_probe(struct platform_device *pdev)
 	if (IS_ERR(j->pclk))
 		return PTR_ERR(j->pclk);
 
+	ret = hjpeg_mmu_init(j);
+	if (ret)
+		return ret;
+
+	ret = v4l2_device_register(&pdev->dev, &j->v4l2_dev);
+	if (ret)
+		goto err_mmu;
+
+	j->m2m_dev = v4l2_m2m_init(&hjpeg_m2m_ops);
+	if (IS_ERR(j->m2m_dev)) {
+		ret = PTR_ERR(j->m2m_dev);
+		goto err_v4l2;
+	}
+
+	j->vdev.lock = &j->vdev_lock;
+	j->vdev.v4l2_dev = &j->v4l2_dev;
+	j->vdev.fops = &hjpeg_fops;
+	j->vdev.ioctl_ops = &hjpeg_ioctl_ops;
+	j->vdev.release = video_device_release_empty;
+	j->vdev.vfl_dir = VFL_DIR_M2M;
+	j->vdev.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M;
+	strscpy(j->vdev.name, HJPEG_NAME, sizeof(j->vdev.name));
+	video_set_drvdata(&j->vdev, j);
+
+	ret = video_register_device(&j->vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_m2m;
+
 	platform_set_drvdata(pdev, j);
-	j->dbg = debugfs_create_file("hisi-jpegenc", 0444, NULL, j,
-				     &hisi_jpegenc_raw_fops);
-	debugfs_create_file("hisi-jpegenc-head", 0444, NULL, j,
-			    &hisi_jpegenc_head_fops);
-
-	if (!do_probe) {
-		dev_info(&pdev->dev, "do_probe=0: resources mapped only\n");
-		return 0;
-	}
-
-	ret = hisi_jpegenc_power_on(j);
-	if (ret) {
-		dev_warn(&pdev->dev, "power-on/register test failed: %d\n", ret);
-		return 0;
-	}
-
-	if (sweep) {
-		sweep_run(j, 320, 240);
-		return 0;
-	}
-
-	if (test)
-		encode_test(j, 320, 240);
-
+	dev_info(&pdev->dev, "Kirin 990 V4L2 JPEG encoder registered as /dev/%s\n",
+		 video_device_node_name(&j->vdev));
 	return 0;
+
+err_m2m:
+	v4l2_m2m_release(j->m2m_dev);
+err_v4l2:
+	v4l2_device_unregister(&j->v4l2_dev);
+err_mmu:
+	hjpeg_mmu_fini(j);
+	return ret;
 }
 
-static void hisi_jpegenc_remove(struct platform_device *pdev)
+static void hjpeg_remove(struct platform_device *pdev)
 {
-	struct hisi_jpegenc *j = platform_get_drvdata(pdev);
+	struct hjpeg_dev *j = platform_get_drvdata(pdev);
 
-	debugfs_remove(j->dbg);
-	if (j->out)
-		dma_free_coherent(j->dev, j->out_size, j->out, j->out_dma);
-	hisi_jpegenc_power_off(j);
+	video_unregister_device(&j->vdev);
+	v4l2_m2m_release(j->m2m_dev);
+	v4l2_device_unregister(&j->v4l2_dev);
+	hjpeg_power_off(j);
+	hjpeg_mmu_fini(j);
 }
 
-static struct platform_driver hisi_jpegenc_driver = {
-	.probe = hisi_jpegenc_probe,
-	.remove = hisi_jpegenc_remove,
+static const struct of_device_id hjpeg_of_match[] = {
+	{ .compatible = "huawei,hjpeg" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, hjpeg_of_match);
+
+static struct platform_driver hjpeg_driver = {
+	.probe = hjpeg_probe,
+	.remove = hjpeg_remove,
 	.driver = {
-		.name = "hisi-jpegenc",
-		.of_match_table = hisi_jpegenc_of_match,
+		.name = HJPEG_NAME,
+		.of_match_table = hjpeg_of_match,
 	},
 };
-module_platform_driver(hisi_jpegenc_driver);
+module_platform_driver(hjpeg_driver);
 
-MODULE_DESCRIPTION("HiSilicon Kirin 990 hardware JPEG encoder bring-up");
+MODULE_DESCRIPTION("HiSilicon Kirin 990 V4L2 M2M hardware JPEG encoder (JPGENC)");
+MODULE_AUTHOR("misaka-imouto");
 MODULE_LICENSE("GPL");
