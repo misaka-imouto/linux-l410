@@ -716,6 +716,8 @@ err_media:
 
 static void hivenc_power_off(struct hivenc_dev *venc)
 {
+	if (!venc->powered)
+		return;
 	venc->powered = false;
 	vedu_write(venc, VEDU_REG_VEDU_BUS_IDLE_REQ, 1);
 	udelay(10);
@@ -2233,6 +2235,8 @@ static void hivenc_remove(struct platform_device *pdev)
 
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
+	if (venc->irq > 0)
+		disable_irq(venc->irq);
 	if (venc->powered)
 		hivenc_power_off(venc);
 	hivenc_mmu_fini(venc);

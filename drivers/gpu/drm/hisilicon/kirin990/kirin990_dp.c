@@ -22,6 +22,7 @@
 #include <linux/math64.h>
 #include <linux/mfd/huawei-echub.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
 
@@ -138,6 +139,7 @@ struct kirin_dp {
 	struct gpio_desc *hpd_gpio;
 	int hpd_irq;
 	struct delayed_work hpd_work;
+	struct mutex lock;
 	struct drm_dp_aux aux;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -229,10 +231,23 @@ static ssize_t kirin_dp_aux_transfer(struct drm_dp_aux *aux, struct drm_dp_aux_m
 {
 	struct kirin_dp *dp = container_of(aux, struct kirin_dp, aux);
 	u32 cmd, status, reply;
-	int ret;
+	ssize_t ret;
 
 	if (WARN_ON(msg->size > 16))
 		return -E2BIG;
+
+	mutex_lock(&dp->lock);
+
+	/*
+	 * Userspace DDC/CI probes (e.g. PowerDevil or ddcutil opening
+	 * /dev/i2c-*) can invoke AUX transfers while no external display is
+	 * attached and the DP TX block is powered down. Accessing DP TX MMIO
+	 * while unpowered triggers an asynchronous SError panic.
+	 */
+	if (!dp->base || !dp->powered) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	/* Write payload into AUX_DATA registers if write request */
 	switch (msg->request & ~DP_AUX_I2C_MOT) {
@@ -245,7 +260,8 @@ static ssize_t kirin_dp_aux_transfer(struct drm_dp_aux *aux, struct drm_dp_aux_m
 	case DP_AUX_I2C_READ:
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out_unlock;
 	}
 
 	/* Build AUX command word according to DWC DP TX hardware spec */
@@ -261,8 +277,10 @@ static ssize_t kirin_dp_aux_transfer(struct drm_dp_aux *aux, struct drm_dp_aux_m
 	/* Wait for completion (BUSY bit 16 clears when done) */
 	ret = readl_poll_timeout(dp->base + DW_DP_AUX_STATUS, status,
 				 !(status & AUX_STATUS_BUSY), 20, 25000);
-	if (ret || (status & AUX_STATUS_TIMEOUT))
-		return -ETIMEDOUT;
+	if (ret || (status & AUX_STATUS_TIMEOUT)) {
+		ret = -ETIMEDOUT;
+		goto out_unlock;
+	}
 
 	reply = FIELD_GET(AUX_STATUS_REPLY_CODE, status);
 	switch (reply) {
@@ -271,13 +289,16 @@ static ssize_t kirin_dp_aux_transfer(struct drm_dp_aux *aux, struct drm_dp_aux_m
 		break;
 	case AUX_REPLY_NACK:
 		msg->reply = DP_AUX_NATIVE_REPLY_NACK;
-		return 0;
+		ret = 0;
+		goto out_unlock;
 	case AUX_REPLY_DEFER:
 		msg->reply = DP_AUX_NATIVE_REPLY_DEFER;
-		return 0;
+		ret = 0;
+		goto out_unlock;
 	default:
 		msg->reply = DP_AUX_NATIVE_REPLY_NACK;
-		return 0;
+		ret = 0;
+		goto out_unlock;
 	}
 
 	/* Read payload from AUX_DATA registers if read request */
@@ -292,15 +313,19 @@ static ssize_t kirin_dp_aux_transfer(struct drm_dp_aux *aux, struct drm_dp_aux_m
 		}
 	}
 
-	return msg->size;
+	ret = msg->size;
+out_unlock:
+	mutex_unlock(&dp->lock);
+	return ret;
 }
 
 static void kirin_dp_power_on(struct kirin_dp *dp)
 {
 	u32 val;
 
+	mutex_lock(&dp->lock);
 	if (dp->powered)
-		return;
+		goto out_unlock;
 
 	/* Power on RTD2172 bridge rails via EC */
 	huawei_echub_hdmi_power(true);
@@ -321,12 +346,17 @@ static void kirin_dp_power_on(struct kirin_dp *dp)
 	writel(val & ~BIT(25), dp->base + DW_DP_PHY_CONFIG);
 
 	dp->powered = true;
+out_unlock:
+	mutex_unlock(&dp->lock);
 }
 
 static void kirin_dp_power_off(struct kirin_dp *dp)
 {
+	mutex_lock(&dp->lock);
 	if (!dp->powered || dp->enabled)
-		return;
+		goto out_unlock;
+
+	dp->powered = false;
 
 	clk_disable_unprepare(dp->clk_ldi1);
 	clk_disable_unprepare(dp->aclk);
@@ -334,7 +364,8 @@ static void kirin_dp_power_off(struct kirin_dp *dp)
 	clk_disable_unprepare(dp->clk_16m);
 
 	huawei_echub_hdmi_power(false);
-	dp->powered = false;
+out_unlock:
+	mutex_unlock(&dp->lock);
 }
 
 static void kirin_dp_hpd_work(struct work_struct *work)
@@ -604,7 +635,8 @@ static void kirin_dp_encoder_disable(struct drm_encoder *encoder,
 	struct kirin_dp *dp = to_kirin_dp_encoder(encoder);
 
 	/* Stop video stream */
-	writel(0, dp->base + DW_DP_VSAMPLE_CTRL);
+	if (dp->powered)
+		writel(0, dp->base + DW_DP_VSAMPLE_CTRL);
 
 	/* Disable SDP LDI in DSS */
 	dss_rmw(dp->dss, DSS_SDP_PIPE_SW_EN, BIT(0), 0);
@@ -650,6 +682,7 @@ int kirin_dp_init(struct kirin_dss *k)
 	if (IS_ERR(dp->hpd_gpio))
 		dp->hpd_gpio = NULL;
 
+	mutex_init(&dp->lock);
 	INIT_DELAYED_WORK(&dp->hpd_work, kirin_dp_hpd_work);
 
 	/* AUX channel setup */
