@@ -105,6 +105,7 @@ ieee802154_alloc_hw(size_t priv_data_len, const struct ieee802154_ops *ops)
 	INIT_WORK(&local->rx_mac_cmd_work, mac802154_rx_mac_cmd_worker);
 
 	init_completion(&local->assoc_done);
+	spin_lock_init(&local->assoc_lock);
 
 	/* init supported flags with 802.15.4 default ranges */
 	phy->supported.max_minbe = 8;
@@ -283,6 +284,8 @@ void ieee802154_unregister_hw(struct ieee802154_hw *hw)
 	ieee802154_remove_interfaces(local);
 
 	rtnl_unlock();
+
+	cancel_delayed_work_sync(&local->scan_work);
 
 	destroy_workqueue(local->mac_wq);
 	destroy_workqueue(local->workqueue);

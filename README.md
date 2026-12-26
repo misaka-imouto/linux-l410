@@ -1,14 +1,14 @@
 # Linux 6.18 for the Huawei Qingyun L410 (Kirin 990)
 
-这是 Linux 稳定版 v6.18.54 加上华为擎云 L410（KLVU-WDU0B，麒麟 990，Mali-G76）支持的内核源码。
-分支 `l410-6.18` 里，上游 v6.18.54 之后的每个提交都是 L410 的改动，`git log v6.18.54..` 就能看全。
+这是 Linux 稳定版 v6.18.71 加上华为擎云 L410（KLVU-WDU0B，麒麟 990，Mali-G76）支持的内核源码。
+分支 `l410-6.18` 里，上游 v6.18.71 之后的每个提交都是 L410 的改动，`git log v6.18.71..` 就能看全。
 
 配套的 Debian 安装脚本、系统配置和各硬件的调试记录在
 [l410-mainline](https://github.com/liuwang97/l410-mainline)。
 
-This branch is upstream Linux v6.18.54 plus the drivers, device tree fixups and configuration
+This branch is upstream Linux v6.18.71 plus the drivers, device tree fixups and configuration
 needed to run it on the Huawei Qingyun L410 laptop. Everything L410-specific is in
-`git log v6.18.54..`.
+`git log v6.18.71..`.
 
 ## 能用的硬件
 
