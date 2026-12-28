@@ -19,6 +19,9 @@
 #include <linux/of_gpio.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
+
+#include <linux/soc/hisilicon/l410-board.h>
 #include <linux/interrupt.h>
 #include <linux/poll.h>
 #include <linux/wait.h>
@@ -53,6 +56,8 @@ struct fingerprint_data {
 	int sensor_type;
 	int irq;
 
+	bool reset_active_low;		/* logical polarity for legacy GPIO path */
+	bool reset_legacy_polarity;	/* legacy descriptor has no active_low flag */
 	bool irq_enabled;
 	atomic_t irq_count;
 	atomic_t irq_latched;	/* sensor pulses its IRQ line; keep it sticky */
@@ -65,6 +70,61 @@ struct fingerprint_data {
 };
 
 static struct fingerprint_data *g_fp_data;
+
+/*
+ * Firmware device trees describe these GPIOs with the vendor's legacy numbering
+ * (bank * 8 + line), where bank N is the gpio controller compatible with
+ * "arm,primecellN" (the same mapping as the vendor's gpioN symbol).  Linux
+ * GPIO numbers are dynamically allocated, so resolve the controller through
+ * the firmware node and derive the descriptor at runtime instead of assuming
+ * a fixed global GPIO number or hardcoding a board's pins.
+ */
+static struct gpio_desc *fingerprint_legacy_gpiod(struct device *dev,
+						  int legacy_gpio,
+						  unsigned long flags,
+						  const char *label)
+{
+	struct device_node *ctrl;
+	struct gpio_device *gdev;
+	int bank = legacy_gpio / 8;
+	int line = legacy_gpio % 8;
+	int base, gpio, ret;
+	char compat[32];
+
+	if (legacy_gpio < 0)
+		return ERR_PTR(-EINVAL);
+
+	snprintf(compat, sizeof(compat), "arm,primecell%d", bank);
+	ctrl = of_find_compatible_node(NULL, NULL, compat);
+	if (!ctrl)
+		return ERR_PTR(-ENODEV);
+
+	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(ctrl));
+	of_node_put(ctrl);
+	if (!gdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	base = gpio_device_get_base(gdev);
+	gpio_device_put(gdev);
+	if (line >= 8)
+		return ERR_PTR(-EINVAL);
+
+	gpio = base + line;
+	ret = devm_gpio_request_one(dev, gpio, flags, label);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return gpio_to_desc(gpio);
+}
+
+static void fingerprint_reset_set(struct fingerprint_data *fp, int value)
+{
+	if (!fp->gpiod_reset)
+		return;
+	if (fp->reset_legacy_polarity && fp->reset_active_low)
+		value = !value;
+	gpiod_set_value(fp->gpiod_reset, value);
+}
 
 static irqreturn_t fingerprint_irq_thread(int irq, void *dev_id)
 {
@@ -179,13 +239,13 @@ static long fingerprint_ioctl_internal(struct fingerprint_data *fp,
 
 	case FP_IOC_CMD_SET_POWEROFF:
 		mutex_lock(&fp->lock);
-		gpiod_set_value(fp->gpiod_reset, 0);
+		fingerprint_reset_set(fp, 0);
 		mutex_unlock(&fp->lock);
 		return 0;
 
 	case FP_IOC_CMD_SET_POWERON:
 		mutex_lock(&fp->lock);
-		gpiod_set_value(fp->gpiod_reset, 1);
+		fingerprint_reset_set(fp, 1);
 		usleep_range(5000, 6000);
 		mutex_unlock(&fp->lock);
 		return 0;
@@ -194,13 +254,9 @@ static long fingerprint_ioctl_internal(struct fingerprint_data *fp,
 		memset(&dev_info, 0, sizeof(dev_info));
 		/*
 		 * These are the "custom" pin numbers the TA's secure-GPIO
-		 * driver uses (bank * 8 + line: 35 * 8 + 1 = 281 for the
-		 * reset on fa8b7000, 29 * 8 + 2 = 234 for the IRQ on
-		 * fa8b1000), not the Linux global numbers (793/746).  The
-		 * fixup sets fingerprint,reset_gpio to 281; handing the TA
-		 * the stale 199 from the firmware tree made its sensor
-		 * bring-up fail ("not find the spi num", Product_id=255) and
-		 * every later operation returned -99.
+		 * driver uses (bank * 8 + line), not the Linux global
+		 * numbers.  The board profile selects the pin for this
+		 * production batch; unknown boards use the firmware DT.
 		 */
 		dev_info.reset_pin = fp->reset_gpio;
 		dev_info.irq_pin = fp->irq_gpio;
@@ -411,6 +467,7 @@ static int fingerprint_parse_dt(struct platform_device *pdev,
 				struct fingerprint_data *fp)
 {
 	struct device_node *np = pdev->dev.of_node;
+	const struct l410_board_profile *board;
 	u32 val;
 
 	if (!np)
@@ -420,6 +477,14 @@ static int fingerprint_parse_dt(struct platform_device *pdev,
 		fp->reset_gpio = val;
 	else
 		fp->reset_gpio = DEFAULT_RESET_GPIO;
+
+	fp->reset_active_low = of_property_read_bool(np,
+						     "fingerprint,reset-active-low");
+	board = l410_board_get();
+	if (board && board->fp_reset_valid) {
+		fp->reset_gpio = board->fp_reset_gpio;
+		fp->reset_active_low = board->fp_reset_active_low;
+	}
 
 	if (!of_property_read_u32(np, "fingerprint,irq_gpio", &val))
 		fp->irq_gpio = val;
@@ -475,14 +540,21 @@ static int fingerprint_probe(struct platform_device *pdev)
 		fp->gpiod_reset = NULL;
 	}
 	if (!fp->gpiod_reset && gpio_is_valid(fp->reset_gpio)) {
-		ret = devm_gpio_request_one(dev, fp->reset_gpio,
-					    GPIOF_OUT_INIT_LOW,
-					    "fingerprint,reset_gpio");
-		if (ret == 0) {
-			fp->gpiod_reset = gpio_to_desc(fp->reset_gpio);
-		} else {
+		unsigned long flags = fp->reset_active_low ?
+			GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW;
+
+		fp->gpiod_reset = fingerprint_legacy_gpiod(dev, fp->reset_gpio,
+							   flags,
+							   "fingerprint,reset_gpio");
+		if (IS_ERR(fp->gpiod_reset)) {
+			ret = PTR_ERR(fp->gpiod_reset);
+			fp->gpiod_reset = NULL;
+			if (ret == -EPROBE_DEFER)
+				return ret;
 			dev_warn(dev, "failed to request reset gpio %d: %d\n",
 				 fp->reset_gpio, ret);
+		} else {
+			fp->reset_legacy_polarity = true;
 		}
 	}
 
@@ -494,12 +566,14 @@ static int fingerprint_probe(struct platform_device *pdev)
 		fp->gpiod_irq = NULL;
 	}
 	if (!fp->gpiod_irq && gpio_is_valid(fp->irq_gpio)) {
-		ret = devm_gpio_request_one(dev, fp->irq_gpio,
-					    GPIOF_IN,
-					    "fingerprint,irq_gpio");
-		if (ret == 0) {
-			fp->gpiod_irq = gpio_to_desc(fp->irq_gpio);
-		} else {
+		fp->gpiod_irq = fingerprint_legacy_gpiod(dev, fp->irq_gpio,
+							 GPIOF_IN,
+							 "fingerprint,irq_gpio");
+		if (IS_ERR(fp->gpiod_irq)) {
+			ret = PTR_ERR(fp->gpiod_irq);
+			fp->gpiod_irq = NULL;
+			if (ret == -EPROBE_DEFER)
+				return ret;
 			dev_warn(dev, "failed to request irq gpio %d: %d\n",
 				 fp->irq_gpio, ret);
 		}

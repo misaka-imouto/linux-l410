@@ -54,6 +54,8 @@ struct tas2562_data {
 	int i_sense_slot;
 	int volume_lvl;
 	int model_id;
+	u32 reset_pulse_ms;
+	u32 reset_settle_ms;
 	bool dac_powered;
 	bool unmuted;
 };
@@ -381,44 +383,35 @@ static int tas2562_mute(struct snd_soc_dai *dai, int mute, int direction)
 }
 
 /*
- * The board drives the shared shutdown GPIO (L410 GPIO 241) with a low pulse
- * and then expects the amplifier to answer on I2C.  The vendor board code
- * pulses 0 for 3 ms, releases it and waits reset_debounce_wait_time (100 ms)
- * before the first transfer; an amplifier that a previous kernel left shut
- * down stays off the bus until it sees that low pulse.
+ * Some boards drive the amplifier's shared shutdown line with a low pulse and
+ * then need a settle delay before the first I2C transfer.  The timings are
+ * board properties (ti,shutdown-pulse-ms / ti,shutdown-settle-ms); boards
+ * that do not specify them keep the standard GPIO-high behaviour.
  */
-#define TAS2562_RESET_LOW_MS	3
-#define TAS2562_RESET_WAIT_MS	100
-
 static int tas2562_reset(struct tas2562_data *tas2562)
 {
 	unsigned int val;
 	int ret;
 
-	if (tas2562->sdz_gpio) {
+	if (tas2562->sdz_gpio && tas2562->reset_pulse_ms) {
 		gpiod_set_value_cansleep(tas2562->sdz_gpio, 0);
-		msleep(TAS2562_RESET_LOW_MS);
+		msleep(tas2562->reset_pulse_ms);
 		gpiod_set_value_cansleep(tas2562->sdz_gpio, 1);
-		msleep(TAS2562_RESET_WAIT_MS);
 	}
+	if (tas2562->reset_settle_ms)
+		msleep(tas2562->reset_settle_ms);
 
 	/* TAS2110 uses a different register map; keep its old probe behaviour. */
 	if (tas2562->model_id == TAS2110)
 		return 0;
 
 	/*
-	 * Do not register a component for a chip that is not there: on the L410
-	 * variant with CS35L36 amplifiers the TAS2562 nodes in the firmware tree
-	 * are unpopulated, and the card has to skip the speaker link instead of
-	 * failing every register access with -EREMOTEIO.
+	 * Do not register a component for a chip that is not there: firmware
+	 * trees can list both amplifier populations even though only one pair
+	 * is populated.  Verify the chip answers before registering.
 	 */
 	ret = regmap_read(tas2562->regmap, TAS2562_REV_ID, &val);
 	if (ret) {
-		/*
-		 * Expected on the L410 variant that ships CS35L36 amplifiers:
-		 * the firmware tree still lists the TAS2562 nodes, so probing
-		 * them and failing is normal, not an error.
-		 */
 		dev_info(tas2562->dev, "no response after reset: %d\n", ret);
 		return ret;
 	}
@@ -739,6 +732,11 @@ static int tas2562_parse_dt(struct tas2562_data *tas2562)
 			tas2562->sdz_gpio = NULL;
 		}
 	}
+
+	fwnode_property_read_u32(dev->fwnode, "ti,shutdown-pulse-ms",
+				 &tas2562->reset_pulse_ms);
+	fwnode_property_read_u32(dev->fwnode, "ti,shutdown-settle-ms",
+				 &tas2562->reset_settle_ms);
 
 	if (tas2562->model_id == TAS2110)
 		return ret;

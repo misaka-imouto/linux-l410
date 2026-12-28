@@ -1,0 +1,28 @@
+// I2C controllers: the firmware DT only names the SoC-specific
+// "hisilicon,designware-i2c" compatible.  Add the standard DesignWare
+// fallback the mainline i2c-designware driver binds to, instead of teaching
+// the generic driver a board-specific compatible string.
+
+&{/amba/i2c@FA871000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};
+
+&{/amba/i2c@FA872000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};
+
+&{/amba/i2c@FA04C000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};
+
+&{/amba/i2c@FA04D000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};
+
+&{/amba/i2c@FA04E000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};
+
+&{/amba/i2c@FA04F000} {
+	compatible = "hisilicon,designware-i2c", "snps,designware-i2c";
+};

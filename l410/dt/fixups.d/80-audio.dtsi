@@ -44,12 +44,17 @@
 	#sound-dai-cells = <0>;
 };
 
-// TAS2562 amplifiers on I2C3 (vendor drove them from user space)
+// TAS2562 amplifiers on I2C3 (vendor drove them from user space).
+// Board reset timing comes from the vendor DT's reset_debounce_wait_time
+// (100 ms) and ctl_sequence (3 ms low pulse), described as properties so
+// the generic codec driver does not hardcode any board's timing.
 &{/amba/i2c@FA04C000/smartpa@4C} {
 	compatible = "ti,tas2562";
 	#sound-dai-cells = <0>;
 	sound-name-prefix = "Left";
 	shutdown-gpios = <&{/amba/gpio@fa8b2000} 1 0>;	/* GPIO 241, shared */
+	ti,shutdown-pulse-ms = <3>;
+	ti,shutdown-settle-ms = <100>;
 	/delete-node/ hw_reset;
 	/delete-node/ irq_handler;
 	/delete-node/ regmap_cfg;
@@ -59,16 +64,23 @@
 	compatible = "ti,tas2562";
 	#sound-dai-cells = <0>;
 	sound-name-prefix = "Right";
+	ti,shutdown-pulse-ms = <3>;
+	ti,shutdown-settle-ms = <100>;
 	/delete-node/ hw_reset;
 	/delete-node/ irq_handler;
 	/delete-node/ regmap_cfg;
 };
 
 /*
- * CS35L36 amplifiers on the KLVU-WDU0 variant.  The two chips share the same
- * shutdown/reset line (GPIO 241) as the TAS2562s; the first driver to probe
- * takes it and the second treats it as a shared reset.  The interrupt lines
- * are GPIO 274 (left) and 275 (right), both active low.
+ * Both speaker amplifier populations are described: TAS2562 at 0x4c/0x4e and
+ * CS35L36 at 0x50/0x52.  Only one pair is populated per unit, and the board
+ * name does not reliably identify it; the sound card probes at runtime and
+ * picks the pair whose driver bound (see hi6405_card_probe()).
+ *
+ * The two CS35L36 chips share the same shutdown/reset line (GPIO 241) as the
+ * TAS2562s; the first driver to probe takes it and the second treats it as a
+ * shared reset.  The interrupt lines are GPIO 274 (left) and 275 (right),
+ * both active low.
  */
 / {
 	l410_amp_va: regulator-amp-va {
@@ -97,6 +109,8 @@
 	reset-gpios = <&{/amba/gpio@fa8b2000} 1 1>;	/* GPIO 241, shared, active low */
 	interrupt-parent = <&{/amba/gpio@fa8b6000}>;
 	interrupts = <2 2>;			/* GPIO 274, falling edge */
+	cirrus,reset-pulse-ms = <1>;
+	cirrus,reset-settle-ms = <100>;
 	cirrus,boost-ind-nanohenry = <1000>;
 	cirrus,boost-ctl-millivolt = <10000>;
 	cirrus,boost-peak-milliamp = <4500>;
@@ -119,6 +133,8 @@
 	reset-gpios = <&{/amba/gpio@fa8b2000} 1 1>;	/* GPIO 241, shared, active low */
 	interrupt-parent = <&{/amba/gpio@fa8b6000}>;
 	interrupts = <3 2>;			/* GPIO 275, falling edge */
+	cirrus,reset-pulse-ms = <1>;
+	cirrus,reset-settle-ms = <100>;
 	cirrus,boost-ind-nanohenry = <1000>;
 	cirrus,boost-ctl-millivolt = <10000>;
 	cirrus,boost-peak-milliamp = <4500>;

@@ -51,6 +51,17 @@ config L410_DEADMAN
 	  Booting with l410_deadman=<seconds> arms it instead and never pets
 	  it, so a hung or unreachable test kernel resets the machine.
 
+config L410_BOARD
+	bool "Huawei L410 board / batch profile selection"
+	depends on ARM64
+	depends on DMI
+	help
+	  Select a Huawei Qingyun L410 board profile from DMI so that wiring
+	  differences between production batches which cannot be probed safely
+	  (for example the fingerprint reset GPIO) do not have to be hardcoded
+	  in the common device-tree fixups or drivers. Unknown boards keep the
+	  firmware device-tree values; l410.board=<name> forces a profile.
+
 config KIRIN990_SUSPEND
 	bool "HiSilicon Kirin 990 system suspend"
 	depends on ARM64 && ARM_PSCI_FW && CPU_IDLE && SUSPEND
