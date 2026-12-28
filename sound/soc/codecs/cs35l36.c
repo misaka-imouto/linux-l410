@@ -1766,21 +1766,32 @@ static int cs35l36_i2c_probe(struct i2c_client *i2c_client)
 	}
 
 	if (cs35l36->reset_gpio) {
-		/*
-		 * Match the L410 vendor board code: drive the reset line high,
-		 * pulse it low, release it and wait reset_debounce_wait_time
-		 * (100 ms) before the first transfer.  Two milliseconds after
-		 * a plain release is not enough on this board; the chip still
-		 * NAKs its device ID.
-		 */
-		gpiod_set_value_cansleep(cs35l36->reset_gpio, 1);
-		msleep(1);
-		gpiod_set_value_cansleep(cs35l36->reset_gpio, 0);
-		msleep(1);
-		gpiod_set_value_cansleep(cs35l36->reset_gpio, 1);
-	}
+		/* Board-specific reset pulse timing from the device tree. */
+		u32 pulse_ms = 0, settle_ms = 0;
+		bool have_pulse, have_settle;
 
-	usleep_range(100000, 101000);
+		have_pulse = !of_property_read_u32(dev->of_node,
+						   "cirrus,reset-pulse-ms",
+						   &pulse_ms);
+		have_settle = !of_property_read_u32(dev->of_node,
+						    "cirrus,reset-settle-ms",
+						    &settle_ms);
+		if (have_pulse) {
+			gpiod_set_value_cansleep(cs35l36->reset_gpio, 1);
+			msleep(pulse_ms);
+			gpiod_set_value_cansleep(cs35l36->reset_gpio, 0);
+			msleep(pulse_ms);
+			gpiod_set_value_cansleep(cs35l36->reset_gpio, 1);
+		} else {
+			gpiod_set_value_cansleep(cs35l36->reset_gpio, 1);
+		}
+		if (have_settle)
+			usleep_range(settle_ms * 1000, settle_ms * 1000 + 1000);
+		else
+			usleep_range(2000, 2100);
+	} else {
+		usleep_range(2000, 2100);
+	}
 
 	/* initialize amplifier */
 	for (i = 0; i < 5; i++) {
@@ -1790,7 +1801,13 @@ static int cs35l36_i2c_probe(struct i2c_client *i2c_client)
 		msleep(20);
 	}
 	if (ret < 0) {
-		dev_err(dev, "Get Device ID failed %d\n", ret);
+		if (ret == -ENXIO || ret == -EREMOTEIO) {
+			/* Expected for a DT node of the unpopulated variant. */
+			dev_info(dev, "no CS35L36 at this address (%d)\n", ret);
+			ret = -ENODEV;
+		} else {
+			dev_err(dev, "Get Device ID failed %d\n", ret);
+		}
 		goto err;
 	}
 
