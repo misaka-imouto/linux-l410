@@ -700,25 +700,13 @@ static void ufs_kirin_pwr_change_pre_change(struct ufs_hba *hba,
 		ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXHSADAPTTYPE), PA_NO_ADAPT);
 }
 
-static int ufs_kirin_pwr_change_notify(struct ufs_hba *hba,
-				       enum ufs_notify_change_status status,
-				       const struct ufs_pa_layer_attr *dev_max_params,
-				       struct ufs_pa_layer_attr *dev_req_params)
+static int ufs_kirin_negotiate_pwr_mode(struct ufs_hba *hba,
+					const struct ufs_pa_layer_attr *dev_max_params,
+					struct ufs_pa_layer_attr *dev_req_params)
 {
 	struct ufs_kirin_host *host = ufshcd_get_variant(hba);
 	struct ufs_host_params host_params;
 	int ret;
-
-	if (status == POST_CHANGE) {
-		dev_info(hba->dev, "power mode: %s-G%u x%u, rate %c, TX equalizer %u.%u dB\n",
-			 dev_req_params->pwr_rx == FAST_MODE ? "FAST" :
-			 dev_req_params->pwr_rx == FASTAUTO_MODE ? "FASTAUTO" :
-			 dev_req_params->pwr_rx == SLOW_MODE ? "SLOW" : "SLOWAUTO",
-			 dev_req_params->gear_rx, dev_req_params->lane_rx,
-			 dev_req_params->hs_rate == PA_HS_MODE_B ? 'B' : 'A',
-			 host->tx_equalizer / 10, host->tx_equalizer % 10);
-		return 0;
-	}
 
 	ufshcd_init_host_params(&host_params);
 	host_params.hs_rx_gear = host->max_hs_gear;
@@ -733,9 +721,27 @@ static int ufs_kirin_pwr_change_notify(struct ufs_hba *hba,
 
 	ret = ufshcd_negotiate_pwr_params(&host_params, dev_max_params,
 					  dev_req_params);
-	if (ret) {
+	if (ret)
 		dev_err(hba->dev, "failed to determine power mode: %d\n", ret);
-		return ret;
+
+	return ret;
+}
+
+static int ufs_kirin_pwr_change_notify(struct ufs_hba *hba,
+				       enum ufs_notify_change_status status,
+				       struct ufs_pa_layer_attr *dev_req_params)
+{
+	struct ufs_kirin_host *host = ufshcd_get_variant(hba);
+
+	if (status == POST_CHANGE) {
+		dev_info(hba->dev, "power mode: %s-G%u x%u, rate %c, TX equalizer %u.%u dB\n",
+			 dev_req_params->pwr_rx == FAST_MODE ? "FAST" :
+			 dev_req_params->pwr_rx == FASTAUTO_MODE ? "FASTAUTO" :
+			 dev_req_params->pwr_rx == SLOW_MODE ? "SLOW" : "SLOWAUTO",
+			 dev_req_params->gear_rx, dev_req_params->lane_rx,
+			 dev_req_params->hs_rate == PA_HS_MODE_B ? 'B' : 'A',
+			 host->tx_equalizer / 10, host->tx_equalizer % 10);
+		return 0;
 	}
 
 	ufs_kirin_pwr_change_pre_change(hba, dev_req_params);
@@ -978,6 +984,7 @@ static const struct ufs_hba_variant_ops ufs_hba_kirin_vops = {
 	.set_dma_mask = ufs_kirin_set_dma_mask,
 	.hce_enable_notify = ufs_kirin_hce_enable_notify,
 	.link_startup_notify = ufs_kirin_link_startup_notify,
+	.negotiate_pwr_mode = ufs_kirin_negotiate_pwr_mode,
 	.pwr_change_notify = ufs_kirin_pwr_change_notify,
 	.suspend = ufs_kirin_suspend,
 	.resume = ufs_kirin_resume,
