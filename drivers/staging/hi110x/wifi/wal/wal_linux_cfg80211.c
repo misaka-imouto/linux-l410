@@ -1329,6 +1329,43 @@ OAL_STATIC oal_bool_enum_uint8 wal_rsn_ie_has_pmkid(const uint8_t *ies, size_t i
     return get_unaligned_le16(rsn + pos) != 0;
 }
 
+/* RSN element in the connect IEs lists the given AKM suite */
+OAL_STATIC oal_bool_enum_uint8 wal_rsn_ie_has_akm(const uint8_t *ies, size_t ies_len, uint32_t suite)
+{
+    const uint8_t *rsn = cfg80211_find_ie(WLAN_EID_RSN, ies, ies_len);
+    uint32_t len, pos, num, i;
+
+    if (rsn == NULL) {
+        return OAL_FALSE;
+    }
+    len = rsn[1];
+    rsn += 2;
+    pos = 2 + 4; /* version, group cipher */
+    if (pos + 2 > len) {
+        return OAL_FALSE;
+    }
+    num = get_unaligned_le16(rsn + pos);
+    pos += 2;
+    if (pos + 4 * num > len) {
+        return OAL_FALSE;
+    }
+    pos += 4 * num; /* pairwise ciphers */
+    if (pos + 2 > len) {
+        return OAL_FALSE;
+    }
+    num = get_unaligned_le16(rsn + pos);
+    pos += 2;
+    if (pos + 4 * num > len) {
+        return OAL_FALSE;
+    }
+    for (i = 0; i < num; i++) {
+        if (get_unaligned_le32(rsn + pos + 4 * i) == suite) {
+            return OAL_TRUE;
+        }
+    }
+    return OAL_FALSE;
+}
+
 /*
  * The hmac runs SAE (external auth through wpa_supplicant) only when the auth type is SAE. wpa_supplicant's
  * connect path (no SME in user space) passes Open System instead when the network has auth_alg=OPEN, which
@@ -1348,6 +1385,18 @@ OAL_STATIC uint8_t wal_cfg80211_connect_auth_type(oal_cfg80211_conn_stru *sme)
         if ((sme->crypto.akm_suites[i] == WLAN_AKM_SUITE_SAE ||
             sme->crypto.akm_suites[i] == WLAN_AKM_SUITE_FT_OVER_SAE) &&
             !wal_rsn_ie_has_pmkid(sme->ie, sme->ie_len)) {
+            /*
+             * The profile asks for SAE, but that alone does not mean this AP uses it:
+             * NetworkManager passes the profile's complete key-mgmt list (PSK, FT-PSK,
+             * SAE, ...) for a plain WPA2-PSK network. Only run SAE when the RSN element
+             * wpa_supplicant built for this association actually selects SAE/FT-SAE;
+             * otherwise the frame exchange falls into external auth and times out.
+             */
+            if (sme->ie != NULL && sme->ie_len > 0 &&
+                !wal_rsn_ie_has_akm(sme->ie, sme->ie_len, WLAN_AKM_SUITE_SAE) &&
+                !wal_rsn_ie_has_akm(sme->ie, sme->ie_len, WLAN_AKM_SUITE_FT_OVER_SAE)) {
+                continue;
+            }
             oam_warning_log1(0, OAM_SF_SAE, "{wal_cfg80211_connect::SAE AKM with auth_type[%d], use SAE}",
                 sme->auth_type);
             return WLAN_WITP_AUTH_SAE;
